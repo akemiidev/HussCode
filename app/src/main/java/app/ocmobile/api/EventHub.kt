@@ -17,6 +17,8 @@ import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 /** One global SSE connection to `/global/event`: events of all projects and sessions. */
 class EventHub(private val api: OpenCodeApi, private val runtime: RuntimeController) {
@@ -51,11 +53,12 @@ class EventHub(private val api: OpenCodeApi, private val runtime: RuntimeControl
     }
 
     private suspend fun stream(onOpen: () -> Unit) {
-        val call = api.streamHttp.newCall(api.request("/global/event").header("Accept", "text/event-stream").build())
+        val v2 = api.localV2
+        val call = api.streamHttp.newCall(api.request(if (v2) "/api/event" else "/global/event").header("Accept", "text/event-stream").build())
         val handle = currentCoroutineContext().job.invokeOnCompletion { call.cancel() }
         try {
             call.execute().use { r ->
-                if (!r.isSuccessful) return
+                if (!r.isSuccessful || r.body.contentType()?.subtype != "event-stream") return
                 onOpen()
                 connected.value = true
                 generation.value++
@@ -64,8 +67,9 @@ class EventHub(private val api: OpenCodeApi, private val runtime: RuntimeControl
                 while (true) {
                     val line = src.readUtf8Line() ?: break
                     if (line.isEmpty()) {
-                        if (data.isNotEmpty()) { dispatch(data.toString()); data.setLength(0) }
+                        if (data.isNotEmpty()) { dispatch(data.toString(), v2); data.setLength(0) }
                     } else if (line.startsWith("data:")) {
+                        if (data.isNotEmpty()) data.append('\n')
                         data.append(line.removePrefix("data:").removePrefix(" "))
                     }
                 }
@@ -73,8 +77,30 @@ class EventHub(private val api: OpenCodeApi, private val runtime: RuntimeControl
         } finally { handle.dispose() }
     }
 
-    private fun dispatch(json: String) {
+    private suspend fun dispatch(json: String, v2: Boolean) {
         val o = runCatching { OcJson.parseToJsonElement(json) as? JsonObject }.getOrNull() ?: return
+        if (v2) {
+            val type = o.str("type") ?: return
+            val props = o.obj("data") ?: return
+            val directory = o.obj("location")?.str("directory")
+            if (type in setOf("session.text.started", "session.text.delta", "session.reasoning.started", "session.reasoning.delta")) {
+                val mid = props.str("assistantMessageID") ?: return
+                val index = props.str("ordinal") ?: return
+                val partType = if (type.startsWith("session.text.")) "text" else "reasoning"
+                val partId = "$mid-$index"
+                if (type.endsWith(".started")) {
+                    events.emit(Event(directory, "message.part.updated", buildJsonObject {
+                        put("sessionID", props.str("sessionID")); put("part", buildJsonObject {
+                            put("id", partId); put("messageID", mid); put("type", partType); put("text", "")
+                        })
+                    }))
+                } else events.emit(Event(directory, "message.part.delta", buildJsonObject {
+                    put("sessionID", props.str("sessionID")); put("messageID", mid); put("partID", partId)
+                    put("field", "text"); put("delta", props.str("delta"))
+                }))
+            } else events.emit(Event(directory, type, props))
+            return
+        }
         val payload = o.obj("payload") ?: o
         val type = payload.str("type") ?: return
         events.tryEmit(Event(o.str("directory"), type, payload.obj("properties") ?: JsonObject(emptyMap())))

@@ -75,7 +75,8 @@ class OpenCodeApi(private val prefs: Prefs) {
         return http.newCall(req).await().use { r ->
             val text = withContext(Dispatchers.IO) { r.body.string() }
             if (!r.isSuccessful) throw ApiException(r.code, errorText(text, r.code))
-            if (text.isBlank()) null else runCatching { OcJson.parseToJsonElement(text) }.getOrNull()
+            if (text.isBlank()) null else runCatching { OcJson.parseToJsonElement(text) }
+                .getOrElse { throw IOException("Invalid JSON from $path", it) }
         }
     }
 
@@ -86,6 +87,13 @@ class OpenCodeApi(private val prefs: Prefs) {
     }
 
     private fun dir(d: String?) = mapOf("directory" to d)
+    private fun sessionPath(path: String = "") = if (localV2) "/api/session$path" else "/session$path"
+    private fun data(value: JsonElement?): JsonElement? = if (localV2) (value as? JsonObject)?.get("data") else value
+    private fun session(value: JsonElement?): Session {
+        val obj = data(value) as? JsonObject ?: throw IOException("Missing session")
+        return OcJson.decodeFromJsonElement(Session.serializer(), if (localV2) JsonObject(obj +
+            ("directory" to JsonPrimitive(obj.obj("location")?.str("directory").orEmpty()))) else obj)
+    }
 
     // ---------- server ----------
 
@@ -129,36 +137,39 @@ class OpenCodeApi(private val prefs: Prefs) {
 
     // ---------- sessions ----------
 
-    suspend fun listSessions(directory: String? = null, limit: Int = 300, search: String? = null): List<Session> =
-        OcJson.decodeFromJsonElement(
-            ListSerializer(Session.serializer()),
-            call("GET", "/session", dir(directory) + mapOf("limit" to limit.toString(), "search" to search)) ?: JsonArray(emptyList()),
-        )
+    suspend fun listSessions(directory: String? = null, limit: Int = 300, search: String? = null): List<Session> {
+        val response = call("GET", sessionPath(), dir(directory) + mapOf("limit" to limit.toString(), "search" to search))
+        val items = data(response) as? JsonArray ?: throw IOException("Missing session list")
+        return items.map { session(if (localV2) JsonObject(mapOf("data" to it)) else it) }
+    }
 
     suspend fun createSession(directory: String, title: String? = null, permission: JsonArray? = null): Session {
         val body = buildJsonObject {
             title?.let { put("title", it) }
-            permission?.let { put("permission", it) }
+            permission?.let { put(if (localV2) "permissions" else "permission", it) }
+            if (localV2) putJsonObject("location") { put("directory", directory) }
         }
-        return OcJson.decodeFromJsonElement(Session.serializer(), call("POST", "/session", dir(directory), body)!!)
+        return session(call("POST", sessionPath(), if (localV2) emptyMap() else dir(directory), body))
     }
 
     suspend fun getSession(id: String, directory: String?): Session =
-        OcJson.decodeFromJsonElement(Session.serializer(), call("GET", "/session/$id", dir(directory))!!)
+        session(call("GET", sessionPath("/$id"), dir(directory)))
 
     suspend fun renameSession(id: String, directory: String?, title: String) {
-        call("PATCH", "/session/$id", dir(directory), buildJsonObject { put("title", title) })
+        call("PATCH", sessionPath("/$id"), dir(directory), buildJsonObject { put("title", title) })
     }
 
     suspend fun archiveSession(id: String, directory: String?) {
-        call("PATCH", "/session/$id", dir(directory), buildJsonObject { putJsonObject("time") { put("archived", System.currentTimeMillis()) } })
+        call("PATCH", sessionPath("/$id"), dir(directory), buildJsonObject {
+            if (localV2) put("archived", true) else putJsonObject("time") { put("archived", System.currentTimeMillis()) }
+        })
     }
 
     suspend fun setSessionPermission(id: String, directory: String?, rules: JsonArray) {
-        call("PATCH", "/session/$id", dir(directory), buildJsonObject { put("permission", rules) })
+        call("PATCH", sessionPath("/$id"), dir(directory), buildJsonObject { put(if (localV2) "permissions" else "permission", rules) })
     }
 
-    suspend fun deleteSession(id: String, directory: String?) { call("DELETE", "/session/$id", dir(directory)) }
+    suspend fun deleteSession(id: String, directory: String?) { call("DELETE", sessionPath("/$id"), dir(directory)) }
 
     suspend fun forkSession(id: String, directory: String?, messageID: String?): Session =
         OcJson.decodeFromJsonElement(
@@ -172,7 +183,7 @@ class OpenCodeApi(private val prefs: Prefs) {
 
     suspend fun deleteMessage(id: String, directory: String?, messageID: String) { call("DELETE", "/session/$id/message/$messageID", dir(directory)) }
 
-    suspend fun abort(id: String, directory: String?) { call("POST", "/session/$id/abort", dir(directory)) }
+    suspend fun abort(id: String, directory: String?) { call("POST", sessionPath("/$id/${if (localV2) "interrupt" else "abort"}"), dir(directory)) }
 
     suspend fun revert(id: String, directory: String?, messageID: String) {
         call("POST", "/session/$id/revert", dir(directory), buildJsonObject { put("messageID", messageID) })
@@ -181,16 +192,33 @@ class OpenCodeApi(private val prefs: Prefs) {
     suspend fun unrevert(id: String, directory: String?) { call("POST", "/session/$id/unrevert", dir(directory)) }
 
     suspend fun statuses(directory: String?): Map<String, JsonObject> =
-        (call("GET", "/session/status", dir(directory)) as? JsonObject)?.mapNotNull { (k, v) -> (v as? JsonObject)?.let { k to it } }?.toMap().orEmpty()
+        (data(call("GET", sessionPath(if (localV2) "/active" else "/status"), dir(directory))) as? JsonObject)
+            ?.mapNotNull { (k, v) -> (v as? JsonObject)?.let { k to it } }?.toMap().orEmpty()
 
     suspend fun messages(id: String, directory: String?, limit: Int = 300): List<MessageWithParts> =
-        parseMessages(call("GET", "/session/$id/message", dir(directory) + mapOf("limit" to limit.toString())) ?: JsonArray(emptyList()))
+        data(call("GET", sessionPath("/$id/message"), dir(directory) + mapOf("limit" to limit.toString()))).let { response ->
+            val items = response as? JsonArray ?: throw IOException("Missing messages")
+            if (!localV2) parseMessages(items) else items.mapNotNull { entry ->
+                val obj = entry as? JsonObject ?: return@mapNotNull null
+                val role = obj.str("type")?.takeIf { it == "user" || it == "assistant" } ?: return@mapNotNull null
+                val mid = obj.str("id") ?: return@mapNotNull null
+                val model = obj.obj("model")
+                val info = JsonObject(obj + mapOf("role" to JsonPrimitive(role), "sessionID" to JsonPrimitive(id),
+                    "modelID" to JsonPrimitive(model?.str("id")), "providerID" to JsonPrimitive(model?.str("providerID"))))
+                val content = if (role == "user") listOf(buildJsonObject { put("type", "text"); put("text", obj.str("text").orEmpty()) }) else obj.arr("content").orEmpty()
+                MessageWithParts(OcJson.decodeFromJsonElement(MessageInfo.serializer(), info), content.mapIndexedNotNull { index, item ->
+                    val part = item as? JsonObject ?: return@mapIndexedNotNull null
+                    Part(JsonObject(part + mapOf("id" to JsonPrimitive("$mid-${index + 1}"), "messageID" to JsonPrimitive(mid)) +
+                        if (part.str("type") == "tool") mapOf("tool" to JsonPrimitive(part.str("name"))) else emptyMap()))
+                })
+            }
+        }
 
     suspend fun todos(id: String, directory: String?): JsonArray =
         call("GET", "/session/$id/todo", dir(directory)) as? JsonArray ?: JsonArray(emptyList())
 
     suspend fun diff(id: String, directory: String?): JsonArray =
-        call("GET", "/session/$id/diff", dir(directory)) as? JsonArray ?: JsonArray(emptyList())
+        data(call("GET", sessionPath("/$id/diff"), dir(directory))) as? JsonArray ?: JsonArray(emptyList())
 
     /** [parts] are ready-made parts: text and files (images as data: URLs). */
     suspend fun promptAsync(
@@ -203,6 +231,25 @@ class OpenCodeApi(private val prefs: Prefs) {
         variant: String?,
         system: String? = null,
     ) {
+        if (localV2) {
+            if (!agent.isNullOrBlank()) call("POST", "/api/session/$id/agent", body = buildJsonObject { put("agent", agent) })
+            if (!providerID.isNullOrBlank() && !modelID.isNullOrBlank()) call("POST", "/api/session/$id/model", body = buildJsonObject {
+                putJsonObject("model") { put("id", modelID); put("providerID", providerID); if (!variant.isNullOrBlank()) put("variant", variant) }
+            })
+            val objects = parts.mapNotNull { it as? JsonObject }
+            val text = objects.mapNotNull { it.takeIf { p -> p.str("type") == "text" }?.str("text") }.joinToString("\n\n")
+            call("POST", "/api/session/$id/prompt", body = buildJsonObject {
+                put("text", listOfNotNull(system, text).filter { it.isNotBlank() }.joinToString("\n\n"))
+                val files = objects.filter { it.str("type") == "file" }
+                if (files.isNotEmpty()) putJsonArray("files") {
+                    files.forEach { file -> add(buildJsonObject {
+                        put("uri", file.str("url") ?: throw IOException("Missing attachment URL"))
+                        file.str("filename")?.let { put("name", it) }
+                    }) }
+                }
+            })
+            return
+        }
         val body = buildJsonObject {
             if (!providerID.isNullOrBlank() && !modelID.isNullOrBlank()) {
                 putJsonObject("model") { put("providerID", providerID); put("modelID", modelID) }
@@ -289,8 +336,23 @@ class OpenCodeApi(private val prefs: Prefs) {
     suspend fun agents(): List<AgentInfo> =
         OcJson.decodeFromJsonElement(ListSerializer(AgentInfo.serializer()), call("GET", "/agent") ?: JsonArray(emptyList()))
 
-    suspend fun commands(): List<NamedItem> =
-        OcJson.decodeFromJsonElement(ListSerializer(NamedItem.serializer()), call("GET", "/command") ?: JsonArray(emptyList()))
+    val localV2 get() = Graph.devices.active() == null
+
+    suspend fun commands(directory: String? = null): List<NamedItem> {
+        val response = if (localV2) {
+            val obj = call("GET", "/api/command", mapOf("location[directory]" to directory)) as? JsonObject
+            obj?.arr("data") ?: throw IOException("Invalid V2 command catalog")
+        } else call("GET", "/command", dir(directory)) ?: JsonArray(emptyList())
+        return OcJson.decodeFromJsonElement(ListSerializer(NamedItem.serializer()), response)
+    }
+
+    suspend fun executeCommand(id: String, name: String, arguments: String) {
+        check(localV2)
+        call("POST", "/api/session/$id/command", body = buildJsonObject {
+            put("name", name)
+            put("text", arguments)
+        })
+    }
 
     suspend fun skills(): List<NamedItem> =
         OcJson.decodeFromJsonElement(ListSerializer(NamedItem.serializer()), call("GET", "/skill") ?: JsonArray(emptyList()))

@@ -30,8 +30,12 @@ class Catalog(private val api: OpenCodeApi, private val prefs: Prefs, private va
             loaded.value = true
         }
         runCatching { agents.value = api.agents().filter { !it.hidden && it.mode != "subagent" } }
-        runCatching { commands.value = api.commands().sortedWith(compareBy({ if (it.source == "skill") 0 else 1 }, { it.name })) }
+        runCatching { refreshCommands(prefs.currentDir) }
         ensureSelection()
+    }
+
+    suspend fun refreshCommands(directory: String?) {
+        commands.value = api.commands(directory).sortedBy { it.name }
     }
 
     private fun rank(id: String) = when (id) { "opencode-go" -> 0; "opencode" -> 1; "anthropic" -> 2; "openai" -> 3; else -> 5 }

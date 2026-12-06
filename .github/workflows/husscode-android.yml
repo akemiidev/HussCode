@@ -25,7 +25,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          (sdkmanager 'platforms;android-37.0' && ./gradlew --no-daemon --console=plain :app:testDebugUnitTest :app:lintDebug :app:assembleDebug -Pabi=arm64-v8a) 2>&1 | tee android-build.log
+          (sdkmanager 'platforms;android-37.0' && ./gradlew --no-daemon --console=plain :app:testDebugUnitTest :app:assembleDebug :app:lintDebug -Pabi=arm64-v8a) 2>&1 | tee android-build.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -34,8 +34,8 @@ jobs:
             android-build.log
             app/build/reports/
       - uses: actions/upload-artifact@v4
-        if: success()
+        if: always()
         with:
           name: husscode-arm64-debug
           path: app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
+          if-no-files-found: warn

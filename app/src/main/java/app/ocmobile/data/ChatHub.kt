@@ -197,10 +197,16 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
     private fun handle(e: EventHub.Event) {
         val p = e.props
         when (e.type) {
+            "session.renamed", "session.archived", "session.unarchived", "session.forked", "session.moved" ->
+                Graph.scope.launch { refreshSessions() }
+            "session.execution.started", "session.execution.succeeded", "session.execution.interrupted", "session.execution.failed", "session.inbox.delivered" -> {
+                val id = p.str("sessionID") ?: return
+                if (e.type != "session.execution.started") Graph.scope.launch { chats[id]?.load() }
+            }
             "session.created", "session.updated" -> p.obj("info")?.let {
                 runCatching { OcJson.decodeFromJsonElement(Session.serializer(), it) }.getOrNull()?.let(::upsert)
-            }
-            "session.deleted" -> p.obj("info")?.str("id")?.let { id -> all.update { it - id }; publish() }
+            } ?: if (api.localV2) { Graph.scope.launch { refreshSessions() }; Unit } else Unit
+            "session.deleted" -> (p.obj("info")?.str("id") ?: p.str("sessionID"))?.let { id -> all.update { it - id }; publish() }
             "session.status" -> {
                 val id = p.str("sessionID") ?: return
                 val t = p.obj("status")?.str("type") ?: return
@@ -328,10 +334,16 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
             api.setSessionPermission(sessionId, dir, JsonArray(rules))
             ruled[sessionId] = ruleKey
         }
-        val text = expandSlash(mega?.text ?: text)
+        val slash = if (api.localV2 && text.startsWith('/') && atts.isEmpty() && keepParts.isEmpty())
+            text.drop(1).split(Regex("\\s+"), limit = 2) else emptyList()
+        val text = if (api.localV2) mega?.text ?: text else expandSlash(mega?.text ?: text)
         // fresh memory goes into the instructions before the request (the agent may have changed it in the last reply)
         if (prefs.memoryEnabled && !Graph.devices.isRemote) kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { Memory.sync() }
         try {
+            if (slash.isNotEmpty() && api.commands(dir).any { it.name == slash[0] }) {
+                api.executeCommand(sessionId, slash[0], slash.getOrElse(1) { "" })
+                return
+            }
             val attParts = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { atts.map { Attachments.toPart(ctx, it) } }
             val parts = buildJsonArray {
                 if (text.isNotBlank() || (keepParts.isEmpty() && attParts.isEmpty())) add(buildJsonObject { put("type", "text"); put("text", text) })
@@ -514,4 +526,3 @@ internal fun nowLine(): String {
     val z = java.time.ZonedDateTime.now()
     return "Now: " + z.format(java.time.format.DateTimeFormatter.ofPattern("EEEE, d MMMM yyyy, HH:mm", java.util.Locale.ENGLISH)) + " (" + z.zone.id + ")"
 }
-

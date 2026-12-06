@@ -21,6 +21,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -48,7 +49,11 @@ fun SlashMenu(state: ComposerState, nav: Nav) {
     val token = state.slashToken
     val open = token != null
     val q = token?.second.orEmpty().lowercase()
-    val items = if (open) all.filter { it.name.lowercase().contains(q) }
+    val directory = Graph.prefs.currentDir
+    LaunchedEffect(open, directory) {
+        if (open) runCatching { Graph.catalog.refreshCommands(directory) }
+    }
+    val items = if (open) all.filter { it.name.contains(q, ignoreCase = true) || it.description.orEmpty().contains(q, ignoreCase = true) }
         .sortedWith(compareBy({ !it.name.lowercase().startsWith(q) }, { it.source != "skill" }, { it.name })) else emptyList()
     val look = Oc.look.id
     val lined = look == "hairline" || look == "terminal"
