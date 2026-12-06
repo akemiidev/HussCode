@@ -212,8 +212,8 @@ fun JsonElement.asObjOrNull(): JsonObject? = this as? JsonObject
 fun parsePermission(o: JsonObject) = PermissionReq(
     id = o.str("id") ?: "",
     sessionID = o.str("sessionID") ?: "",
-    permission = o.str("permission") ?: "",
-    patterns = o.arr("patterns")?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.orEmpty(),
+    permission = o.str("permission") ?: o.str("action") ?: "",
+    patterns = (o.arr("patterns") ?: o.arr("resources"))?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.orEmpty(),
     metadata = o.obj("metadata") ?: JsonObject(emptyMap()),
     callID = o.obj("tool")?.str("callID"),
 )

@@ -89,6 +89,16 @@ class OpenCodeApi(private val prefs: Prefs) {
     private fun dir(d: String?) = mapOf("directory" to d)
     private fun sessionPath(path: String = "") = if (localV2) "/api/session$path" else "/session$path"
     private fun data(value: JsonElement?): JsonElement? = if (localV2) (value as? JsonObject)?.get("data") else value
+    private fun rules(value: JsonArray) = if (!localV2) value else buildJsonArray {
+        for (entry in value) {
+            val rule = entry as? JsonObject ?: throw IOException("Invalid permission rule")
+            add(buildJsonObject {
+                put("action", rule.str("permission") ?: throw IOException("Missing permission action"))
+                put("resource", rule.str("pattern") ?: throw IOException("Missing permission resource"))
+                put("effect", rule.str("action") ?: throw IOException("Missing permission effect"))
+            })
+        }
+    }
     private fun session(value: JsonElement?): Session {
         val obj = data(value) as? JsonObject ?: throw IOException("Missing session")
         return OcJson.decodeFromJsonElement(Session.serializer(), if (localV2) JsonObject(obj +
@@ -119,7 +129,8 @@ class OpenCodeApi(private val prefs: Prefs) {
     } catch (e: Exception) { "Not reachable — is it on, on the same network, and is `opencode serve` running?" }
 
     suspend fun healthVersion(): String? = try {
-        (call("GET", "/global/health") as? JsonObject)?.takeIf { it.bool("healthy") == true }?.str("version")
+        (call("GET", if (localV2) "/api/info" else "/global/health") as? JsonObject)
+            ?.takeIf { localV2 || it.bool("healthy") == true }?.str("version")
     } catch (_: Exception) { null }
 
     /** Checks a remote server's address and password before saving; returns the OpenCode version or throws with the reason. */
@@ -146,7 +157,7 @@ class OpenCodeApi(private val prefs: Prefs) {
     suspend fun createSession(directory: String, title: String? = null, permission: JsonArray? = null): Session {
         val body = buildJsonObject {
             title?.let { put("title", it) }
-            permission?.let { put(if (localV2) "permissions" else "permission", it) }
+            permission?.let { put(if (localV2) "permissions" else "permission", rules(it)) }
             if (localV2) putJsonObject("location") { put("directory", directory) }
         }
         return session(call("POST", sessionPath(), if (localV2) emptyMap() else dir(directory), body))
@@ -166,16 +177,15 @@ class OpenCodeApi(private val prefs: Prefs) {
     }
 
     suspend fun setSessionPermission(id: String, directory: String?, rules: JsonArray) {
-        call("PATCH", sessionPath("/$id"), dir(directory), buildJsonObject { put(if (localV2) "permissions" else "permission", rules) })
+        call("PATCH", sessionPath("/$id"), dir(directory), buildJsonObject { put(if (localV2) "permissions" else "permission", rules(rules)) })
     }
 
     suspend fun deleteSession(id: String, directory: String?) { call("DELETE", sessionPath("/$id"), dir(directory)) }
 
     suspend fun forkSession(id: String, directory: String?, messageID: String?): Session =
-        OcJson.decodeFromJsonElement(
-            Session.serializer(),
-            call("POST", "/session/$id/fork", dir(directory), buildJsonObject { messageID?.let { put("messageID", it) } })!!,
-        )
+        session(call("POST", sessionPath("/$id/fork"), dir(directory), buildJsonObject {
+            messageID?.let { put(if (localV2) "before" else "messageID", it) }
+        }))
 
     suspend fun summarize(id: String, directory: String?, providerID: String, modelID: String) {
         call("POST", "/session/$id/summarize", dir(directory), buildJsonObject { put("providerID", providerID); put("modelID", modelID) })
@@ -265,10 +275,17 @@ class OpenCodeApi(private val prefs: Prefs) {
     // ---------- permissions and questions ----------
 
     suspend fun permissions(directory: String?): List<PermissionReq> =
-        (call("GET", "/permission", dir(directory)) as? JsonArray).orEmpty().mapNotNull { (it as? JsonObject)?.let(::parsePermission) }
+        (data(call("GET", if (localV2) "/api/permission/request" else "/permission",
+            if (localV2) mapOf("location[directory]" to directory) else dir(directory))) as? JsonArray)
+            .orEmpty().mapNotNull { (it as? JsonObject)?.let(::parsePermission) }
 
-    suspend fun replyPermission(requestId: String, directory: String?, reply: String) {
-        call("POST", "/permission/$requestId/reply", dir(directory), buildJsonObject { put("reply", reply) })
+    suspend fun replyPermission(requestId: String, directory: String?, reply: String, sessionId: String? = null) {
+        val path = if (localV2) {
+            val sid = sessionId ?: Graph.chats.permissions.value.firstOrNull { it.id == requestId }?.sessionID
+                ?: throw IOException("Permission request has no session")
+            "/api/session/$sid/permission/$requestId/reply"
+        } else "/permission/$requestId/reply"
+        call("POST", path, dir(directory), buildJsonObject { put(if (localV2) "decision" else "reply", reply) })
     }
 
     suspend fun questions(directory: String?): List<QuestionReq> =
@@ -284,11 +301,32 @@ class OpenCodeApi(private val prefs: Prefs) {
 
     // ---------- providers and models ----------
 
-    suspend fun connectedProviders(): ProvidersResponse =
-        OcJson.decodeFromJsonElement(ProvidersResponse.serializer(), call("GET", "/config/providers")!!)
+    private suspend fun catalogV2(resource: String, directory: String? = prefs.currentDir): List<JsonObject> =
+        (data(call("GET", "/api/$resource", mapOf("location[directory]" to directory))) as? JsonArray
+            ?: throw IOException("Invalid V2 $resource catalog")).mapNotNull { it as? JsonObject }
 
-    suspend fun allProviders(): AllProvidersResponse =
-        OcJson.decodeFromJsonElement(AllProvidersResponse.serializer(), call("GET", "/provider")!!)
+    suspend fun connectedProviders(): ProvidersResponse {
+        if (!localV2) return OcJson.decodeFromJsonElement(ProvidersResponse.serializer(), call("GET", "/config/providers")!!)
+        val models = catalogV2("model").filter { it.bool("enabled") != false }.groupBy { it.str("providerID") }
+        return ProvidersResponse(catalogV2("provider").mapNotNull { p ->
+            val pid = p.str("id") ?: return@mapNotNull null
+            ProviderInfo(pid, p.str("name") ?: pid, models = models[pid].orEmpty().mapNotNull { m ->
+                val id = m.str("id") ?: return@mapNotNull null
+                val inputs = m.obj("capabilities")?.arr("input").orEmpty().mapNotNull { (it as? JsonPrimitive)?.content }.toSet()
+                id to ModelInfo(id, m.str("name") ?: id, pid, m.str("family"), m.str("status"),
+                    Caps(toolcall = m.obj("capabilities")?.bool("tools") == true, input = Modalities(image = "image" in inputs, pdf = "pdf" in inputs)),
+                    m.obj("limit")?.let { Limit(it.long("context") ?: 0, it.long("output") ?: 0) }, m.obj("cost"),
+                    m.arr("variants")?.mapNotNull { variant -> (variant as? JsonObject)?.let { v -> v.str("id")?.let { it to v } } }?.toMap())
+            }.toMap())
+        })
+    }
+
+    suspend fun allProviders(): AllProvidersResponse = if (localV2) {
+        val connected = connectedProviders().providers.map { it.id }
+        AllProvidersResponse(catalogV2("integration").mapNotNull { p ->
+            p.str("id")?.let { AllProvider(it, p.str("name") ?: it) }
+        }, connected)
+    } else OcJson.decodeFromJsonElement(AllProvidersResponse.serializer(), call("GET", "/provider")!!)
 
     suspend fun providerAuthMethods(): Map<String, List<AuthMethod>> =
         OcJson.decodeFromJsonElement(
@@ -297,7 +335,8 @@ class OpenCodeApi(private val prefs: Prefs) {
         )
 
     suspend fun setApiKey(providerId: String, key: String) {
-        call("PUT", "/auth/$providerId", body = buildJsonObject { put("type", "api"); put("key", key) })
+        if (localV2) call("POST", "/api/integration/$providerId/connect/key", body = buildJsonObject { put("key", key) })
+        else call("PUT", "/auth/$providerId", body = buildJsonObject { put("type", "api"); put("key", key) })
     }
 
     suspend fun removeAuth(providerId: String) { call("DELETE", "/auth/$providerId") }
@@ -322,7 +361,7 @@ class OpenCodeApi(private val prefs: Prefs) {
     }
 
     /** After keys change, instances must be recreated to see the new providers. */
-    suspend fun disposeAll() { call("POST", "/global/dispose") }
+    suspend fun disposeAll() { call("POST", if (localV2) "/api/location/reload" else "/global/dispose") }
 
     // ---------- config, agents, MCP ----------
 
@@ -333,8 +372,9 @@ class OpenCodeApi(private val prefs: Prefs) {
 
     suspend fun patchConfig(patch: JsonObject): JsonObject = call("PATCH", "/config", body = patch) as? JsonObject ?: JsonObject(emptyMap())
 
-    suspend fun agents(): List<AgentInfo> =
-        OcJson.decodeFromJsonElement(ListSerializer(AgentInfo.serializer()), call("GET", "/agent") ?: JsonArray(emptyList()))
+    suspend fun agents(): List<AgentInfo> = if (localV2) catalogV2("agent").mapNotNull { a ->
+        a.str("id")?.let { AgentInfo(it, a.str("description"), a.str("mode") ?: "primary", hidden = a.bool("hidden") == true) }
+    } else OcJson.decodeFromJsonElement(ListSerializer(AgentInfo.serializer()), call("GET", "/agent") ?: JsonArray(emptyList()))
 
     val localV2 get() = Graph.devices.active() == null
 
@@ -354,20 +394,26 @@ class OpenCodeApi(private val prefs: Prefs) {
         })
     }
 
-    suspend fun skills(): List<NamedItem> =
-        OcJson.decodeFromJsonElement(ListSerializer(NamedItem.serializer()), call("GET", "/skill") ?: JsonArray(emptyList()))
+    suspend fun skills(directory: String? = prefs.currentDir): List<NamedItem> = if (localV2) catalogV2("skill", directory).mapNotNull { s ->
+        s.str("id")?.let { NamedItem(it, s.str("description"), "skill", location = s.str("path"), content = s.str("content")) }
+    } else OcJson.decodeFromJsonElement(ListSerializer(NamedItem.serializer()), call("GET", "/skill", dir(directory)) ?: JsonArray(emptyList()))
 
     /** Tools the server gives the model (built-in and MCP), with descriptions and parameter schemas. */
     suspend fun tools(providerId: String, modelId: String, directory: String?): JsonArray =
         call("GET", "/experimental/tool", mapOf("provider" to providerId, "model" to modelId, "directory" to directory)) as? JsonArray ?: JsonArray(emptyList())
 
-    suspend fun mcpStatus(): JsonObject = call("GET", "/mcp") as? JsonObject ?: JsonObject(emptyMap())
+    suspend fun mcpStatus(): JsonObject = if (localV2) JsonObject(catalogV2("mcp").mapNotNull { server ->
+        val name = server.str("name") ?: return@mapNotNull null
+        name to (server.obj("status") ?: return@mapNotNull null)
+    }.toMap()) else call("GET", "/mcp") as? JsonObject ?: JsonObject(emptyMap())
 
-    suspend fun mcpConnect(name: String) { call("POST", "/mcp/$name/connect") }
-    suspend fun mcpDisconnect(name: String) { call("POST", "/mcp/$name/disconnect") }
+    suspend fun mcpConnect(name: String) { call("POST", if (localV2) "/api/experimental/mcp/$name/connect" else "/mcp/$name/connect") }
+    suspend fun mcpDisconnect(name: String) { call("POST", if (localV2) "/api/experimental/mcp/$name/disconnect" else "/mcp/$name/disconnect") }
 
     suspend fun mcpAdd(name: String, config: JsonObject) {
-        call("POST", "/mcp", body = buildJsonObject { put("name", name); put("config", config) })
+        if (localV2) call("PUT", "/api/experimental/mcp/$name", body = buildJsonObject {
+            put("config", JsonObject(config - "enabled" + ("disabled" to JsonPrimitive(config.bool("enabled") == false))))
+        }) else call("POST", "/mcp", body = buildJsonObject { put("name", name); put("config", config) })
     }
 
     /** The server's default working directory (for a remote device, where the app has no projects of its own). */

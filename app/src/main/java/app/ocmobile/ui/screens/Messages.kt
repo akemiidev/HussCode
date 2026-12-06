@@ -592,7 +592,7 @@ fun PermissionCard(r: PermissionReq, directory: String?) {
     val c = Oc.c
     fun reply(kind: String) {
         Graph.chats.permissions.value = Graph.chats.permissions.value.filterNot { it.id == r.id }
-        Graph.scope.launch { runCatching { Graph.api.replyPermission(r.id, directory, kind) } }
+        Graph.scope.launch { runCatching { Graph.api.replyPermission(r.id, directory, kind, r.sessionID) } }
     }
     Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp).clip(Oc.round(24.dp)).background(c.surface).border(1.dp, c.border, Oc.round(24.dp)).padding(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -713,7 +713,7 @@ fun PermissionPanel(r: PermissionReq, directory: String?) {
     val c = Oc.c
     fun reply(kind: String) {
         Graph.chats.permissions.value = Graph.chats.permissions.value.filterNot { it.id == r.id }
-        Graph.scope.launch { runCatching { Graph.api.replyPermission(r.id, directory, kind) } }
+        Graph.scope.launch { runCatching { Graph.api.replyPermission(r.id, directory, kind, r.sessionID) } }
     }
     Column(Modifier.padding(horizontal = 12.dp).fillMaxWidth().clip(Oc.round(22.dp)).background(c.surface).border(1.dp, c.border, Oc.round(22.dp)).padding(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {

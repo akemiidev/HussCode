@@ -221,7 +221,7 @@ class Prefs(ctx: Context) {
     var agent by str("agent", "build")
     /** Saved setups (Profiles): name, provider, model, variant, agent, permission mode; tab-separated, one per line. */
     var profiles by str("profiles", "")
-    var permissionMode by str("permission_mode", "auto")  // ask | edits | auto
+    var permissionMode by str("permission_mode", "ask")  // ask | edits | auto
     var currentDir by str("current_dir", app.ocmobile.runtime.RuntimePaths.WORKSPACE)
     var pinned by str("pinned", "")
     var memoryOff by str("memory_off", "")               // chats where memory is off while it's on for the rest

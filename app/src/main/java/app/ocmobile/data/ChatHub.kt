@@ -2,6 +2,7 @@ package app.ocmobile.data
 
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import app.ocmobile.Graph
 import app.ocmobile.api.EventHub
 import app.ocmobile.api.OcJson
@@ -133,7 +134,7 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
             }
             val (auto, manual) = perms.partition { autoAllows(it.permission) }
             permissions.value = manual
-            auto.forEach { r -> Graph.scope.launch { runCatching { api.replyPermission(r.id, session(r.sessionID)?.directory, "once") } } }
+            auto.forEach { r -> Graph.scope.launch { runCatching { api.replyPermission(r.id, session(r.sessionID)?.directory, "once", r.sessionID) } } }
             questions.value = qs
             findInterrupted(st.keys)
             statuses.value = st
@@ -231,7 +232,7 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
                 // the mode already allows this: answer ourselves, don't bother the user (old sessions, agent rules)
                 if (autoAllows(r.permission)) {
                     val dir = e.directory ?: session(r.sessionID)?.directory
-                    Graph.scope.launch { runCatching { api.replyPermission(r.id, dir, "once") }.onFailure { permissions.update { l -> l.filterNot { it.id == r.id } + r } } }
+                    Graph.scope.launch { runCatching { api.replyPermission(r.id, dir, "once", r.sessionID) }.onFailure { permissions.update { l -> l.filterNot { it.id == r.id } + r } } }
                 } else permissions.update { l -> l.filterNot { it.id == r.id } + r }
             }
             "permission.replied" -> p.str("requestID")?.let { rid -> permissions.update { l -> l.filterNot { it.id == rid } } }
@@ -251,7 +252,9 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
                     Sounds.play(Sounds.S.Error)
                     // a double knock for a failed reply, unlike the single tick of a finished one
                     if (prefs.haptics) runCatching {
-                        Graph.app.getSystemService(android.os.Vibrator::class.java)?.vibrate(android.os.VibrationEffect.createPredefined(android.os.VibrationEffect.EFFECT_DOUBLE_CLICK))
+                        val v = Graph.app.getSystemService(android.os.Vibrator::class.java)
+                        if (Build.VERSION.SDK_INT >= 29) v?.vibrate(android.os.VibrationEffect.createPredefined(android.os.VibrationEffect.EFFECT_DOUBLE_CLICK))
+                        else @Suppress("DEPRECATION") v?.vibrate(longArrayOf(0, 80, 60, 80), -1)
                     }
                 }
                 app.ocmobile.ui.components.MascotSignals.outcome = app.ocmobile.ui.components.Outcome(ok = false, sessionId = p.str("sessionID"))
@@ -324,9 +327,12 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
         // a Mega search: the risk notice on the first one, its instructions and web rules on every message
         val mega = MegaSearch.prepare(sessionId, text, internal)
         Sounds.play(Sounds.S.Send)
-        // the bubble first, in the same frame the input empties: the rules below may wait on the network
-        val localId = if (keepParts.isEmpty()) chat(sessionId).addLocalUser(mega?.text ?: text, atts) else null
         val dir = session(sessionId)?.directory
+        val slash = if (api.localV2 && text.startsWith('/') && atts.isEmpty() && keepParts.isEmpty())
+            text.drop(1).split(Regex("\\s+"), limit = 2) else emptyList()
+        val serverCommand = slash.isNotEmpty() && Graph.catalog.commands.value.any { it.name == slash[0] }
+        // the bubble first, in the same frame the input empties: the rules below may wait on the network
+        val localId = if (keepParts.isEmpty() && !serverCommand) chat(sessionId).addLocalUser(mega?.text ?: text, atts) else null
         val ruleKey = prefs.permissionMode + "/" + prefs.memoryOn(sessionId) + "/" + prefs.memoryEnabled + "/" + Team.mode + Team.always.sorted() + Team.pool + prefs.teamMembers.hashCode() +
             (if (mega != null) "/mega/" + MegaSearch.ruleKey(sessionId) else "")
         if (ruled[sessionId] != ruleKey) runCatching {
@@ -334,13 +340,11 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
             api.setSessionPermission(sessionId, dir, JsonArray(rules))
             ruled[sessionId] = ruleKey
         }
-        val slash = if (api.localV2 && text.startsWith('/') && atts.isEmpty() && keepParts.isEmpty())
-            text.drop(1).split(Regex("\\s+"), limit = 2) else emptyList()
         val text = if (api.localV2) mega?.text ?: text else expandSlash(mega?.text ?: text)
         // fresh memory goes into the instructions before the request (the agent may have changed it in the last reply)
         if (prefs.memoryEnabled && !Graph.devices.isRemote) kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { Memory.sync() }
         try {
-            if (slash.isNotEmpty() && api.commands(dir).any { it.name == slash[0] }) {
+            if (serverCommand) {
                 api.executeCommand(sessionId, slash[0], slash.getOrElse(1) { "" })
                 return
             }

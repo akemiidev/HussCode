@@ -100,6 +100,14 @@ object PhoneBridge {
         if (Graph.devices.isRemote) return
         val on = Graph.prefs.phoneTools
         val url = "http://127.0.0.1:$PORT/mcp"
+        if (Graph.api.localV2) {
+            Integrations.installSkill()
+            if (on) Graph.api.mcpAdd(NAME, buildJsonObject {
+                put("type", "remote"); put("url", url); put("oauth", false)
+                putJsonObject("headers") { put("Authorization", "Bearer $token") }
+            }) else if (Graph.api.mcpStatus()[NAME] != null) Graph.api.mcpDisconnect(NAME)
+            return
+        }
         val cfgFile = Graph.paths.host("/root/.config/opencode/opencode.jsonc")
         val cur = runCatching { org.json.JSONObject(cfgFile.readText()).optJSONObject("mcp")?.optJSONObject(NAME) }.getOrNull()
         val same = cur != null && cur.optString("url") == url && cur.optBoolean("enabled", true) == on &&

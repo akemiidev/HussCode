@@ -376,7 +376,7 @@ fun TaskPermissionPanel(r: PermissionReq, directory: String?) {
     val ref = Team.refOf(agent)
     fun reply(kind: String) {
         Graph.chats.permissions.value = Graph.chats.permissions.value.filterNot { it.id == r.id }
-        scope.launch { runCatching { Graph.api.replyPermission(r.id, directory, kind) } }
+        scope.launch { runCatching { Graph.api.replyPermission(r.id, directory, kind, r.sessionID) } }
     }
     Column(Modifier.padding(horizontal = 12.dp).fillMaxWidth().clip(Oc.round(22.dp)).background(c.surface).border(1.dp, c.accent.copy(alpha = 0.5f), Oc.round(22.dp)).padding(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
