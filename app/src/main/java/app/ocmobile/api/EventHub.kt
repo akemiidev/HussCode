@@ -98,6 +98,14 @@ class EventHub(private val api: OpenCodeApi, private val runtime: RuntimeControl
                     put("sessionID", props.str("sessionID")); put("messageID", mid); put("partID", partId)
                     put("field", "text"); put("delta", props.str("delta"))
                 }))
+            } else if (type == "SessionStatusUpdated") {
+                events.emit(Event(directory, "session.status", props))
+            } else if (type == "session.execution.failed") {
+                events.emit(Event(directory, "session.error", buildJsonObject {
+                    put("sessionID", props.str("sessionID"))
+                    put("error", props["error"] ?: JsonObject(emptyMap()))
+                }))
+                events.emit(Event(directory, type, props))
             } else events.emit(Event(directory, type, props))
             return
         }

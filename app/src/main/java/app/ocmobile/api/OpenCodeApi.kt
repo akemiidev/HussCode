@@ -110,23 +110,35 @@ class OpenCodeApi(private val prefs: Prefs) {
     /** For readiness polling: a short timeout so a stuck request doesn't delay the next try. */
     private val healthHttp by lazy { http.newBuilder().callTimeout(2, TimeUnit.SECONDS).build() }
 
-    suspend fun healthVersionOrThrow(): String? = healthHttp.newCall(request("/global/health").build()).await().use { r ->
-        val text = withContext(Dispatchers.IO) { r.body.string() }
-        if (!r.isSuccessful) throw ApiException(r.code, "health ${r.code}")
-        (runCatching { OcJson.parseToJsonElement(text) as? JsonObject }.getOrNull())?.takeIf { it.bool("healthy") == true }?.str("version")
+    /** Remote devices may run V1 or V2: accept whichever health schema answers. */
+    private suspend fun remoteVersion(url: String, password: String): String? {
+        val client = healthHttp.newBuilder().connectTimeout(4, TimeUnit.SECONDS).readTimeout(4, TimeUnit.SECONDS).build()
+        var unauthorized = false
+        var answered = false
+        for (path in arrayOf("/api/info", "/global/health")) {
+            val req = Request.Builder().url(url.trimEnd('/') + path)
+                .header("Authorization", Credentials.basic("opencode", password)).build()
+            val response = runCatching { client.newCall(req).await() }.getOrNull() ?: continue
+            response.use { r ->
+                if (r.code == 401) { unauthorized = true; return@use }
+                if (!r.isSuccessful) return@use
+                answered = true
+                if ("json" !in r.body.contentType()?.subtype.orEmpty()) return@use
+                val text = withContext(Dispatchers.IO) { r.body.string() }
+                val obj = runCatching { OcJson.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return@use
+                val version = obj.str("version")
+                if (!version.isNullOrBlank()) return version
+            }
+        }
+        if (unauthorized) throw ApiException(401, "Wrong password")
+        if (!answered) throw IOException("Not reachable — is it on, on the same network, and is `opencode serve` running?")
+        return null
     }
 
     /** Checks another server before switching to it: does it answer and does the password fit. null means fine, otherwise the reason. */
     suspend fun reachable(url: String, password: String): String? = try {
-        val req = Request.Builder().url("$url/global/health").header("Authorization", Credentials.basic("opencode", password)).build()
-        healthHttp.newBuilder().connectTimeout(4, TimeUnit.SECONDS).readTimeout(4, TimeUnit.SECONDS).build().newCall(req).await().use { r ->
-            when {
-                r.code == 401 -> "Wrong password"
-                !r.isSuccessful -> "Server answered ${r.code}"
-                else -> null
-            }
-        }
-    } catch (e: Exception) { "Not reachable — is it on, on the same network, and is `opencode serve` running?" }
+        if (remoteVersion(url, password) == null) "Not an OpenCode server" else null
+    } catch (e: Exception) { e.message }
 
     suspend fun healthVersion(): String? = try {
         (call("GET", if (localV2) "/api/info" else "/global/health") as? JsonObject)
@@ -134,17 +146,8 @@ class OpenCodeApi(private val prefs: Prefs) {
     } catch (_: Exception) { null }
 
     /** Checks a remote server's address and password before saving; returns the OpenCode version or throws with the reason. */
-    suspend fun probe(url: String, password: String): String {
-        val req = Request.Builder().url(url.trimEnd('/') + "/global/health").header("Authorization", Credentials.basic("opencode", password)).build()
-        return http.newCall(req).await().use { r ->
-            val text = withContext(Dispatchers.IO) { r.body.string() }
-            when {
-                r.code == 401 -> throw ApiException(401, "Wrong password")
-                !r.isSuccessful -> throw ApiException(r.code, "Server answered ${r.code}")
-                else -> (runCatching { OcJson.parseToJsonElement(text) as? JsonObject }.getOrNull())?.str("version") ?: "unknown"
-            }
-        }
-    }
+    suspend fun probe(url: String, password: String): String =
+        remoteVersion(url, password) ?: throw IOException("Not an OpenCode server")
 
     // ---------- sessions ----------
 

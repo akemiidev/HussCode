@@ -460,7 +460,8 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
             Sounds.play(Sounds.S.Done)
             if (prefs.haptics) runCatching {
                 val v = ctx.getSystemService(android.os.Vibrator::class.java)
-                v?.vibrate(android.os.VibrationEffect.createPredefined(android.os.VibrationEffect.EFFECT_TICK))
+                if (Build.VERSION.SDK_INT >= 29) v?.vibrate(android.os.VibrationEffect.createPredefined(android.os.VibrationEffect.EFFECT_TICK))
+                else @Suppress("DEPRECATION") v?.vibrate(25L)
             }
             return
         }

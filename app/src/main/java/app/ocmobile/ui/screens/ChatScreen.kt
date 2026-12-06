@@ -481,15 +481,17 @@ fun ChatScreen(id: String, nav: Nav, onMenu: () -> Unit) {
                 androidx.compose.animation.AnimatedContent(myQuestion?.id ?: myPerm?.id, label = "ask", transitionSpec = {
                     (androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(140)) + androidx.compose.animation.slideInVertically(androidx.compose.animation.core.tween(160)) { it / 4 }) togetherWith
                         androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(90))
-                }) { _ ->
+                }) { targetState ->
+                    androidx.compose.runtime.key(targetState) {
                     if (myQuestion != null) QuestionPanel(myQuestion, chat.directory)
                     else if (myPerm != null && myPerm.permission == "task") app.ocmobile.ui.components.TaskPermissionPanel(myPerm, chat.directory)
                     else if (myPerm != null) Column {
                         if (myPerm.sessionID != id) Txt("${app.ocmobile.data.Team.display(allS[myPerm.sessionID]?.agent)} asks", Modifier.padding(start = 24.dp, bottom = 6.dp), size = 13.sp, color = Oc.c.accent)
                         PermissionPanel(myPerm, chat.directory)
-                    }
-                }
-            } else Box(Modifier.navigationBarsPadding()) {
+                     }
+                     }
+                 }
+             } else Box(Modifier.navigationBarsPadding()) {
                 ComposerHost(
                     state = state, nav = nav, busy = busy || sendingNow, sessionId = id,
                     placeholder = if (sendingNow) "Sending…" else if (editing != null) "Edit your message" else if (megaLive) "Add a hint while it searches" else if (Oc.look.id == "claude") "Reply or hold to talk" else "Reply to ${if (app.ocmobile.data.Persona.on) "cl0udly" else "OpenCode"}…",

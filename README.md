@@ -22,7 +22,7 @@
   <a href="../../issues/new"><b>Report a bug</b></a>
 </p>
 
-cl0udly runs a full OpenCode server on your Android phone. It unpacks Ubuntu 24.04 in proot (no root), starts `opencode serve` on the phone and gives it an app built for a touch screen. The agent writes and runs code, builds sites you can open right away, answers with charts and pictures, and can act on the phone itself. You don't need a computer, but you can connect to OpenCode on one too.
+HussCode runs a full OpenCode server on your Android phone. It unpacks Debian 12 Slim in proot (no root), starts OpenCode V2 2.4.5 on the phone and gives it the original cl0udly interface built for a touch screen. See [docs/HUSSCODE.md](docs/HUSSCODE.md) for the changes. The agent writes and runs code, builds sites you can open right away, answers with charts and pictures, and can act on the phone itself. You don't need a computer, but you can connect to OpenCode on one too.
 
 <p align="center">
   <a href="https://almost-apps.vercel.app/video/cl0udly-film.mp4">
