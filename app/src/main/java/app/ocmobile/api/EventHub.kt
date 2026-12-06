@@ -81,7 +81,11 @@ class EventHub(private val api: OpenCodeApi, private val runtime: RuntimeControl
         val o = runCatching { OcJson.parseToJsonElement(json) as? JsonObject }.getOrNull() ?: return
         if (v2) {
             val type = o.str("type") ?: return
-            val props = o.obj("data") ?: return
+            val raw = o.obj("data") ?: return
+            // V2 puts the event clock at the top level; SSE-only placeholders need it to sort after the user's message.
+            val props = if (raw["time"] == null) JsonObject(raw + ("time" to buildJsonObject {
+                put("created", o.long("created") ?: System.currentTimeMillis())
+            })) else raw
             val directory = o.obj("location")?.str("directory")
             if (type in setOf("session.text.started", "session.text.delta", "session.reasoning.started", "session.reasoning.delta")) {
                 val mid = props.str("assistantMessageID") ?: return
@@ -90,7 +94,7 @@ class EventHub(private val api: OpenCodeApi, private val runtime: RuntimeControl
                 val partId = "$mid-$index"
                 if (type.endsWith(".started")) {
                     events.emit(Event(directory, "message.part.updated", buildJsonObject {
-                        put("sessionID", props.str("sessionID")); put("part", buildJsonObject {
+                        put("sessionID", props.str("sessionID")); put("time", props["time"] ?: JsonObject(emptyMap())); put("part", buildJsonObject {
                             put("id", partId); put("messageID", mid); put("type", partType); put("text", "")
                         })
                     }))

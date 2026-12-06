@@ -62,7 +62,7 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
     private suspend fun findInterrupted(nowBusy: Set<String>) {
         val was = prefs.busyIds.split(',').filter { it.isNotBlank() }.toSet()
         val found = was.filter { it !in nowBusy && it in all.value && !isIncognito(it) }.filter { id ->
-            val last = runCatching { api.messages(id, session(id)?.directory, 4) }.getOrNull()?.lastOrNull { !it.info.isUser }?.info
+            val last = runCatching { api.messages(id, session(id)?.directory, 4, newestFirst = true) }.getOrNull()?.lastOrNull { !it.info.isUser }?.info
             last == null || last.time.completed == null || last.error != null
         }
         if (found.isNotEmpty()) {

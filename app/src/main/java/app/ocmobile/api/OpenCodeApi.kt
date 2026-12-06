@@ -151,10 +151,30 @@ class OpenCodeApi(private val prefs: Prefs) {
 
     // ---------- sessions ----------
 
-    suspend fun listSessions(directory: String? = null, limit: Int = 300, search: String? = null): List<Session> {
-        val response = call("GET", sessionPath(), dir(directory) + mapOf("limit" to limit.toString(), "search" to search))
-        val items = data(response) as? JsonArray ?: throw IOException("Missing session list")
-        return items.map { session(if (localV2) JsonObject(mapOf("data" to it)) else it) }
+    suspend fun listSessions(directory: String? = null, limit: Int = 500, search: String? = null): List<Session> {
+        if (!localV2) {
+            val response = call("GET", sessionPath(), dir(directory) + mapOf("limit" to limit.toString(), "search" to search))
+            val items = data(response) as? JsonArray ?: throw IOException("Missing session list")
+            return items.map { session(it) }
+        }
+        val found = ArrayList<Session>()
+        val seen = HashSet<String>()
+        var cursor: String? = null
+        for (page in 0 until 200) {
+            val query = if (cursor == null) mapOf("limit" to ApiLimits.clamp(limit).toString(), "search" to search)
+            else mapOf("cursor" to cursor)
+            val response = call("GET", sessionPath(), dir(directory) + query) as? JsonObject
+                ?: throw IOException("Missing session list")
+            val items = response.arr("data") ?: throw IOException("Invalid V2 session list")
+            val before = found.size
+            items.forEach { entry ->
+                val s = session(JsonObject(mapOf("data" to entry)))
+                if (seen.add(s.id)) found.add(s)
+            }
+            cursor = response.obj("cursor")?.str("next")
+            if (cursor.isNullOrBlank() || items.isEmpty() || found.size == before) break
+        }
+        return found
     }
 
     suspend fun createSession(directory: String, title: String? = null, permission: JsonArray? = null): Session {
@@ -191,41 +211,72 @@ class OpenCodeApi(private val prefs: Prefs) {
         }))
 
     suspend fun summarize(id: String, directory: String?, providerID: String, modelID: String) {
-        call("POST", "/session/$id/summarize", dir(directory), buildJsonObject { put("providerID", providerID); put("modelID", modelID) })
+        if (localV2) call("POST", "/api/session/$id/compact", body = buildJsonObject { })
+        else call("POST", "/session/$id/summarize", dir(directory), buildJsonObject { put("providerID", providerID); put("modelID", modelID) })
     }
 
-    suspend fun deleteMessage(id: String, directory: String?, messageID: String) { call("DELETE", "/session/$id/message/$messageID", dir(directory)) }
+    suspend fun deleteMessage(id: String, directory: String?, messageID: String) {
+        call("DELETE", if (localV2) "/api/session/$id/message/$messageID" else "/session/$id/message/$messageID", dir(directory))
+    }
 
     suspend fun abort(id: String, directory: String?) { call("POST", sessionPath("/$id/${if (localV2) "interrupt" else "abort"}"), dir(directory)) }
 
+    /** V2 reverts a whole session (DELETE); it has no message-level revert body. */
     suspend fun revert(id: String, directory: String?, messageID: String) {
-        call("POST", "/session/$id/revert", dir(directory), buildJsonObject { put("messageID", messageID) })
+        if (localV2) call("DELETE", "/api/session/$id/revert")
+        else call("POST", "/session/$id/revert", dir(directory), buildJsonObject { put("messageID", messageID) })
     }
 
-    suspend fun unrevert(id: String, directory: String?) { call("POST", "/session/$id/unrevert", dir(directory)) }
+    suspend fun unrevert(id: String, directory: String?) {
+        if (!localV2) call("POST", "/session/$id/unrevert", dir(directory))
+    }
 
     suspend fun statuses(directory: String?): Map<String, JsonObject> =
         (data(call("GET", sessionPath(if (localV2) "/active" else "/status"), dir(directory))) as? JsonObject)
             ?.mapNotNull { (k, v) -> (v as? JsonObject)?.let { k to it } }?.toMap().orEmpty()
 
-    suspend fun messages(id: String, directory: String?, limit: Int = 300): List<MessageWithParts> =
-        data(call("GET", sessionPath("/$id/message"), dir(directory) + mapOf("limit" to limit.toString()))).let { response ->
-            val items = response as? JsonArray ?: throw IOException("Missing messages")
-            if (!localV2) parseMessages(items) else items.mapNotNull { entry ->
-                val obj = entry as? JsonObject ?: return@mapNotNull null
-                val role = obj.str("type")?.takeIf { it == "user" || it == "assistant" } ?: return@mapNotNull null
-                val mid = obj.str("id") ?: return@mapNotNull null
-                val model = obj.obj("model")
-                val info = JsonObject(obj + mapOf("role" to JsonPrimitive(role), "sessionID" to JsonPrimitive(id),
-                    "modelID" to JsonPrimitive(model?.str("id")), "providerID" to JsonPrimitive(model?.str("providerID"))))
-                val content = if (role == "user") listOf(buildJsonObject { put("type", "text"); put("text", obj.str("text").orEmpty()) }) else obj.arr("content").orEmpty()
-                MessageWithParts(OcJson.decodeFromJsonElement(MessageInfo.serializer(), info), content.mapIndexedNotNull { index, item ->
-                    val part = item as? JsonObject ?: return@mapIndexedNotNull null
-                    Part(JsonObject(part + mapOf("id" to JsonPrimitive("$mid-${index + 1}"), "messageID" to JsonPrimitive(mid)) +
-                        if (part.str("type") == "tool") mapOf("tool" to JsonPrimitive(part.str("name"))) else emptyMap()))
-                })
-            }
+    private fun v2Message(entry: JsonElement, sessionId: String): MessageWithParts? {
+        val obj = entry as? JsonObject ?: return null
+        val role = obj.str("type")?.takeIf { it == "user" || it == "assistant" } ?: return null
+        val mid = obj.str("id") ?: return null
+        val model = obj.obj("model")
+        val info = JsonObject(obj + mapOf("role" to JsonPrimitive(role), "sessionID" to JsonPrimitive(sessionId),
+            "modelID" to JsonPrimitive(model?.str("id")), "providerID" to JsonPrimitive(model?.str("providerID"))))
+        val content = if (role == "user") listOf(buildJsonObject { put("type", "text"); put("text", obj.str("text").orEmpty()) }) else obj.arr("content").orEmpty()
+        return MessageWithParts(OcJson.decodeFromJsonElement(MessageInfo.serializer(), info), content.mapIndexedNotNull { index, item ->
+            val part = item as? JsonObject ?: return@mapIndexedNotNull null
+            Part(JsonObject(part + mapOf("id" to JsonPrimitive("$mid-${index + 1}"), "messageID" to JsonPrimitive(mid)) +
+                if (part.str("type") == "tool") mapOf("tool" to JsonPrimitive(part.str("name"))) else emptyMap()))
+        })
+    }
+
+    /**
+     * V2 defaults to newest-first and rejects pages above 200. Walk every page with its opaque cursor,
+     * then return one chronological, deduplicated history. [newestFirst] serves callers that only want the tail.
+     */
+    suspend fun messages(id: String, directory: String?, limit: Int = 400, newestFirst: Boolean = false): List<MessageWithParts> {
+        if (!localV2) {
+            val response = data(call("GET", sessionPath("/$id/message"), dir(directory) + mapOf("limit" to limit.toString())))
+            return parseMessages(response as? JsonArray ?: throw IOException("Missing messages"))
         }
+        val pageSize = ApiLimits.clamp(limit)
+        val found = ArrayList<MessageWithParts>()
+        val seen = HashSet<String>()
+        var cursor: String? = null
+        for (page in 0 until 200) {
+            val query = if (cursor == null) mapOf("limit" to pageSize.toString(), "order" to "asc") else mapOf("cursor" to cursor)
+            val response = call("GET", sessionPath("/$id/message"), dir(directory) + query) as? JsonObject
+                ?: throw IOException("Missing messages")
+            val items = response.arr("data") ?: throw IOException("Invalid V2 message page")
+            val before = found.size
+            items.forEach { entry -> v2Message(entry, id)?.let { if (seen.add(it.info.id)) found.add(it) } }
+            if (newestFirst || items.isEmpty()) break
+            cursor = response.obj("cursor")?.str("next")
+            if (cursor.isNullOrBlank() || found.size == before) break
+        }
+        val ordered = MessageOrder.sorted(found) { it.info.time.created to it.info.id }
+        return if (newestFirst) ordered.asReversed() else ordered
+    }
 
     suspend fun todos(id: String, directory: String?): JsonArray =
         call("GET", "/session/$id/todo", dir(directory)) as? JsonArray ?: JsonArray(emptyList())
@@ -451,19 +502,34 @@ class OpenCodeApi(private val prefs: Prefs) {
     }
 
     /** The server's default working directory (for a remote device, where the app has no projects of its own). */
-    suspend fun serverDirectory(): String? = (call("GET", "/path") as? JsonObject)?.str("directory")
+    suspend fun serverDirectory(): String? = if (localV2) {
+        (call("GET", "/api/location") as? JsonObject)?.str("directory")
+    } else (call("GET", "/path") as? JsonObject)?.str("directory")
 
-    suspend fun projects(): JsonArray = call("GET", "/project") as? JsonArray ?: JsonArray(emptyList())
+    suspend fun projects(): JsonArray {
+        if (!localV2) return call("GET", "/project") as? JsonArray ?: JsonArray(emptyList())
+        val response = call("GET", "/api/project") as? JsonArray ?: return JsonArray(emptyList())
+        // V2 calls the project root "canonical"; ChatHub expects the V1 "worktree" field.
+        return JsonArray(response.map { entry ->
+            val p = entry as? JsonObject ?: return@map entry
+            JsonObject(p + mapOf("worktree" to JsonPrimitive(p.str("worktree") ?: p.str("canonical").orEmpty())))
+        })
+    }
 
-    suspend fun findFiles(query: String, directory: String?): List<String> =
-        (call("GET", "/find/file", dir(directory) + mapOf("query" to query, "limit" to "20")) as? JsonArray).orEmpty().mapNotNull { (it as? JsonPrimitive)?.content }
+    suspend fun findFiles(query: String, directory: String?): List<String> {
+        if (!localV2) return (call("GET", "/find/file", dir(directory) + mapOf("query" to query, "limit" to "20")) as? JsonArray)
+            .orEmpty().mapNotNull { (it as? JsonPrimitive)?.content }
+        val response = call("GET", "/api/fs/find", mapOf("location[directory]" to directory, "query" to query, "type" to "file", "limit" to "20")) as? JsonObject
+            ?: return emptyList()
+        return (data(response) as? JsonArray).orEmpty().mapNotNull { (it as? JsonObject)?.str("path") }
+    }
 
     /**
      * A file's contents from the server's computer (inside the project): text as is, anything else as
      * base64 with its type. For Remote Control, where the files are not on this phone.
      */
-    suspend fun fileContent(path: String, directory: String?): JsonObject? =
-        call("GET", "/file/content", dir(directory) + mapOf("path" to path)) as? JsonObject
+    suspend fun fileContent(path: String, directory: String?): JsonObject? = if (localV2) null
+    else call("GET", "/file/content", dir(directory) + mapOf("path" to path)) as? JsonObject
 
     private fun JsonArray?.orEmpty() = this ?: JsonArray(emptyList())
 }

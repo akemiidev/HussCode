@@ -5,6 +5,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import app.ocmobile.api.MessageInfo
+import app.ocmobile.api.MessageOrder
 import app.ocmobile.api.OcJson
 import app.ocmobile.api.OpenCodeApi
 import app.ocmobile.api.TimeInfo
@@ -69,7 +70,11 @@ class Chat(val id: String, private val api: OpenCodeApi) {
 
     fun dropLocal(id: String) { messages.removeAll { it.id == id } }
 
-    fun truncateFrom(messageId: String) { messages.removeAll { it.id >= messageId } }
+    fun truncateFrom(messageId: String) {
+        val target = find(messageId) ?: return
+        val from = MessageOrder.key(target.info.time.created, target.info.id)
+        messages.removeAll { MessageOrder.compare(MessageOrder.key(it.info.time.created, it.info.id), from) >= 0 }
+    }
 
     suspend fun load() {
         try {
@@ -77,9 +82,13 @@ class Chat(val id: String, private val api: OpenCodeApi) {
             val fresh = list.map { m -> ChatMessage(m.info.id, m.info).also { it.parts.addAll(m.parts) } }
             val locals = messages.filter { it.id.startsWith("zzzz-local-") }
             messages.clear()
-            messages.addAll(fresh)
-            // a message we showed right away and the server hasn't returned yet must not blink and vanish
-            locals.forEach { l -> if (fresh.none { it.info.isUser && it.parts.firstOrNull()?.text == l.parts.firstOrNull()?.text && it.id > "" && (it.info.time.created >= l.info.time.created - 5000) }) messages.add(l) }
+            // the draft and its confirmed copy are the same user message: keep one, in its real time slot
+            messages.addAll(MessageOrder.merge(locals, fresh,
+                { m -> MessageOrder.key(m.info.time.created, m.info.id) },
+                { a, b -> a.id == b.id || (a.id.startsWith("zzzz-local-") != b.id.startsWith("zzzz-local-") &&
+                    a.info.isUser && b.info.isUser && a.parts.firstOrNull()?.text == b.parts.firstOrNull()?.text &&
+                    kotlin.math.abs(a.info.time.created - b.info.time.created) < 5000) }
+            ))
             initialIds.clear(); initialIds.addAll(fresh.map { it.id })
             live = true
             loadError = null
@@ -124,7 +133,9 @@ class Chat(val id: String, private val api: OpenCodeApi) {
             "message.removed" -> props.str("messageID")?.let { mid -> messages.removeAll { it.id == mid } }
             "message.part.updated" -> {
                 val part = props.obj("part")?.let(::Part) ?: return
-                val m = find(part.messageID) ?: insert(ChatMessage(part.messageID, MessageInfo(id = part.messageID, sessionID = id, role = "assistant")))
+                val created = props.obj("time")?.long("created") ?: System.currentTimeMillis()
+                val m = find(part.messageID) ?: insert(ChatMessage(part.messageID,
+                    MessageInfo(id = part.messageID, sessionID = id, role = "assistant", time = TimeInfo(created = created))))
                 m.upsertPart(part)
             }
             "message.part.delta" -> {
@@ -146,10 +157,11 @@ class Chat(val id: String, private val api: OpenCodeApi) {
 
     private fun find(mid: String) = messages.firstOrNull { it.id == mid }
 
-    /** Message ids grow over time, so the order is lexicographic. */
+    /** V2 ids are not a reliable clock: the server's created time is, ids only break ties. */
     private fun insert(m: ChatMessage): ChatMessage {
+        val key = MessageOrder.key(m.info.time.created, m.info.id)
         var i = messages.size
-        while (i > 0 && messages[i - 1].id > m.id) i--
+        while (i > 0 && MessageOrder.compare(MessageOrder.key(messages[i - 1].info.time.created, messages[i - 1].info.id), key) > 0) i--
         messages.add(i, m)
         return m
     }
