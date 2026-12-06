@@ -1,7 +1,6 @@
 package app.ocmobile
 
 import app.ocmobile.data.Sync
-import app.ocmobile.runtime.OcUpdater
 import app.ocmobile.data.I18n
 import android.app.Application
 import app.ocmobile.api.EventHub
@@ -54,7 +53,6 @@ object Graph {
     lateinit var chats: ChatHub
     lateinit var usage: UsageTracker
     lateinit var catalog: Catalog
-    lateinit var ocUpdater: OcUpdater
 
     fun init(a: Application) {
         app = a
@@ -63,7 +61,7 @@ object Graph {
         paths = RuntimePaths(a)
         devices = Devices(prefs)
         api = OpenCodeApi(prefs)
-        runtime = RuntimeController(a, paths, prefs, api)
+        runtime = RuntimeController(a, paths, prefs)
         // people who used the app before the welcome screen existed don't see it again
         if (!prefs.onboarded && paths.rootfsReady && prefs.loginSeen) prefs.onboarded = true
         // no local server on this phone: the tour waits for it, so go straight to the app and connect a computer
@@ -76,7 +74,6 @@ object Graph {
         chats.start()
         catalog.start()
         usage.start()
-        ocUpdater = OcUpdater(runtime, scope).also { it.start() }
         Sync.start(a)
         Scheduler.load(a)
         PhoneBridge.start()

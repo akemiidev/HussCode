@@ -14,13 +14,15 @@ object Downloader {
         .followRedirects(true)
         .build()
 
-    fun fetch(url: String, dest: File, sha256: String?, onProgress: (done: Long, total: Long) -> Unit) {
+    fun fetch(url: String, dest: File, sha256: String, bearer: (() -> String)? = null, onProgress: (done: Long, total: Long) -> Unit) {
         dest.parentFile?.mkdirs()
-        if (dest.exists() && (sha256 == null || sha256Of(dest) == sha256)) {
+        if (dest.exists() && sha256Of(dest) == sha256) {
             onProgress(dest.length(), dest.length()); return
         }
         val part = File(dest.path + ".part")
-        client.newCall(Request.Builder().url(url).header("User-Agent", "opencode-mobile").build()).execute().use { r ->
+        val request = Request.Builder().url(url).header("User-Agent", "HussCode")
+        bearer?.let { request.header("Authorization", "Bearer ${it()}") }
+        client.newCall(request.build()).execute().use { r ->
             if (!r.isSuccessful) error("Download $url: HTTP ${r.code}")
             val body = r.body
             val total = body.contentLength()
@@ -40,7 +42,7 @@ object Downloader {
                 }
             }
             val got = md.digest().joinToString("") { "%02x".format(it) }
-            if (sha256 != null && got != sha256) {
+            if (got != sha256) {
                 part.delete()
                 error("Checksum mismatch for ${dest.name}: $got")
             }

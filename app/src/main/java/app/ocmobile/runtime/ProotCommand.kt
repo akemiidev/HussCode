@@ -1,28 +1,39 @@
 package app.ocmobile.runtime
 
-import app.ocmobile.data.Prefs
 import java.io.File
 
-/** Builds the proot command line: a guest Ubuntu with fake root and a "proper" /proc. */
-class ProotCommand(private val paths: RuntimePaths, private val prefs: Prefs) {
+/** Builds the proot command line: a Debian guest with fake root and a "proper" /proc. */
+class ProotCommand(private val paths: RuntimePaths) {
 
-    fun env(): Map<String, String> = buildMap {
+    fun env(extraEnv: Map<String, String> = emptyMap()): Map<String, String> = buildMap {
         put("LD_LIBRARY_PATH", "${paths.nativeDir}:${paths.libDir.path}")
         put("PROOT_LOADER", paths.prootLoader.path)
         put("PROOT_TMP_DIR", paths.tmp.path)
-        if (prefs.noSeccomp) put("PROOT_NO_SECCOMP", "1")
+        put("HOME", "/root")
+        put("USER", "root")
+        put("LOGNAME", "root")
+        put("SHELL", "/bin/bash")
+        put("PATH", "/opt/${RuntimeArtifacts.NODE_DIR}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+        put("TERM", "xterm-256color")
+        put("LANG", "C.UTF-8")
+        put("TMPDIR", "/tmp")
+        put("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt")
+        put("NODE_EXTRA_CA_CERTS", "/etc/ssl/certs/ca-certificates.crt")
+        put("DEBIAN_FRONTEND", "noninteractive")
+        put("TZ", timeZone())
+        putAll(extraEnv)
     }
 
-    /** [guestArgv] runs inside the rootfs under `env -i` with a clean environment. */
-    fun build(guestArgv: List<String>, cwd: String = "/root", extraEnv: Map<String, String> = emptyMap()): List<String> {
-        prepareFakeProc()
+    fun build(guestArgv: List<String>, cwd: String = "/root", rootfs: File = paths.rootfs): List<String> {
+        prepareFakeProc(rootfs)
+        paths.workspace.mkdirs()
         val cmd = mutableListOf(
             paths.proot.path,
             "--kernel-release=6.2.1-PRoot-Distro",
             "--link2symlink",
             "--kill-on-exit",
             "--root-id",
-            "--rootfs=${paths.rootfs.path}",
+            "--rootfs=${rootfs.path}",
             "--cwd=$cwd",
             "--bind=/dev",
             "--bind=/dev/urandom:/dev/random",
@@ -36,28 +47,21 @@ class ProotCommand(private val paths: RuntimePaths, private val prefs: Prefs) {
             "--bind=${paths.fake}/stat:/proc/stat",
             "--bind=${paths.fake}/uptime:/proc/uptime",
             "--bind=${paths.fake}/version:/proc/version",
-            "--bind=${File(paths.rootfs, "tmp")}:/dev/shm",
+            "--bind=${File(rootfs, "tmp")}:/dev/shm",
+            "--bind=${paths.workspace.path}:${RuntimePaths.WORKSPACE}",
+            "--bind=${paths.workspace.path}:${RuntimePaths.LEGACY_WORKSPACE}",
         )
-        val guestEnv = linkedMapOf(
-            "HOME" to "/root",
-            "USER" to "root",
-            "LOGNAME" to "root",
-            "SHELL" to "/bin/bash",
-            "PATH" to "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-            "TERM" to "xterm-256color",
-            "LANG" to "C.UTF-8",
-            "TMPDIR" to "/tmp",
-            "SSL_CERT_FILE" to "/etc/ssl/certs/ca-certificates.crt",
-            "NODE_EXTRA_CA_CERTS" to "/etc/ssl/certs/ca-certificates.crt",
-            "DEBIAN_FRONTEND" to "noninteractive",
-            "TZ" to timeZone(),
-        ).apply { putAll(extraEnv) }
-        cmd += "/usr/bin/env"
-        cmd += "-i"
-        guestEnv.forEach { (k, v) -> cmd += "$k=$v" }
+        cmd += listOf("/usr/bin/env", "-u", "LD_LIBRARY_PATH", "-u", "PROOT_LOADER", "-u", "PROOT_TMP_DIR", "--")
         cmd += guestArgv
         return cmd
     }
+
+    /** Secrets belong in the process environment, not the PRoot command line. */
+    fun process(guestArgv: List<String>, cwd: String, extraEnv: Map<String, String> = emptyMap(), rootfs: File = paths.rootfs) =
+        ProcessBuilder(build(guestArgv, cwd, rootfs)).redirectErrorStream(true).apply {
+            environment().clear()
+            environment().putAll(env(extraEnv))
+        }
 
     /**
      * The phone's time zone, so `date` and the agent's clock match the user's: the zone name when the
@@ -74,10 +78,10 @@ class ProotCommand(private val paths: RuntimePaths, private val prefs: Prefs) {
     }
 
     /** Android hides /proc/stat and others from apps; Bun/Node read them, so we provide our own. */
-    private fun prepareFakeProc() {
+    private fun prepareFakeProc(rootfs: File) {
         paths.fake.mkdirs()
         paths.tmp.mkdirs()
-        File(paths.rootfs, "tmp").mkdirs()
+        File(rootfs, "tmp").mkdirs()
         val cpus = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
         write("loadavg", "0.12 0.07 0.02 2/165 765\n")
         write("uptime", "124.08 932.80\n")

@@ -5,6 +5,8 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FilterInputStream
 import java.io.InputStream
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.util.zip.GZIPInputStream
 
 /**
@@ -62,19 +64,19 @@ object TarExtractor {
                 (paxLink ?: longLink)?.let { link = it }
                 longName = null; longLink = null; paxPath = null; paxLink = null
 
-                val rel = name.removePrefix("./").trimStart('/').trimEnd('/')
+                val rel = name.removePrefix("./").trimEnd('/')
+                if (name.startsWith('/')) error("tar: absolute archive path")
                 if (rel.isEmpty() || rel.split('/').any { it == ".." }) {
                     skip(gz, size + pad(size)); skipped++; continue
                 }
                 val target = File(dest, rel)
-                val parent = target.parentFile
-                parent?.mkdirs()
-                if (parent != null && !parent.canonicalFile.path.startsWith(destCanon.path)) {
-                    skip(gz, size + pad(size)); skipped++; continue
-                }
+                val parent = target.parentFile ?: error("tar: missing parent for $rel")
+                check(parent.canonicalFile.toPath().startsWith(destCanon.toPath())) { "tar: path escapes extraction root: $rel" }
+                parent.mkdirs()
 
                 when (type) {
                     '5' -> {
+                        check(!Files.isSymbolicLink(target.toPath())) { "tar: directory is a symbolic link: $rel" }
                         target.mkdirs()
                         dirModes += target to mode
                     }
@@ -84,15 +86,17 @@ object TarExtractor {
                         files++
                     }
                     '1' -> {
-                        val src = File(dest, link.trimStart('/').removePrefix("./"))
+                        val src = File(dest, link.removePrefix("./"))
+                        check(!link.startsWith('/') && src.canonicalFile.toPath().startsWith(destCanon.toPath()) &&
+                            Files.isRegularFile(src.toPath(), NOFOLLOW_LINKS)) { "tar: invalid hard link: $rel" }
                         target.delete()
-                        if (src.exists()) src.copyTo(target, overwrite = true)
+                        src.copyTo(target, overwrite = false)
                         Os.chmod(target.path, (mode and 0xFFF and 0x1FF) or 0x180)
                         files++
                     }
                     '0', '\u0000', '7' -> {
-                        target.delete()
-                        target.outputStream().buffered(1 shl 16).use { out ->
+                        Files.deleteIfExists(target.toPath())
+                        Files.newOutputStream(target.toPath(), java.nio.file.StandardOpenOption.CREATE_NEW, java.nio.file.StandardOpenOption.WRITE).buffered(1 shl 16).use { out ->
                             var left = size
                             val buf = ByteArray(1 shl 16)
                             while (left > 0) {
@@ -128,7 +132,7 @@ object TarExtractor {
         val buf = ByteArray(1 shl 14)
         while (left > 0) {
             val r = i.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
-            if (r < 0) return
+            if (r < 0) error("tar: truncated archive")
             left -= r
         }
     }

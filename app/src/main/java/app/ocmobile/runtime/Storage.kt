@@ -8,19 +8,18 @@ import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.attribute.BasicFileAttributes
 
-/** What the local Ubuntu takes on the phone, in bytes, split the way a person thinks about it. */
-data class StorageUse(val opencode: Long, val previous: Long, val aptCache: Long, val home: Long, val system: Long) {
-    val total get() = opencode + previous + aptCache + home + system
+/** What the local Debian takes on the phone, in bytes. */
+data class StorageUse(val opencode: Long, val aptCache: Long, val home: Long, val system: Long) {
+    val total get() = opencode + aptCache + home + system
     /** What [Storage.clean] can give back without touching chats or files. */
-    val freeable get() = previous + aptCache
+    val freeable get() = aptCache
 }
 
 /**
- * Keeps the install small: apt drops downloaded packages and keeps its lists compressed, the previous
- * OpenCode goes after a few days of the new one working, and Server settings shows where the space went.
+ * Keeps the install small: apt drops downloaded packages and keeps its lists compressed.
  */
 object Storage {
-    /** apt inside Ubuntu: no .deb kept after installing, package lists stay gzipped (about a fifth of the size). */
+    /** Keep apt package lists compressed and remove .deb files after installation. */
     const val APT_SLIM = "APT::Keep-Downloaded-Packages \"false\";\n" +
         "Binary::apt::APT::Keep-Downloaded-Packages \"false\";\n" +
         "Acquire::GzipIndexes \"true\";\n" +
@@ -38,28 +37,23 @@ object Storage {
 
     fun measure(paths: RuntimePaths): StorageUse {
         val root = paths.rootfs
-        val oc = size(paths.opencodeBin) + size(File(paths.opencodeBin.parentFile, "opencode.next"))
-        val prev = size(File(paths.opencodeBin.parentFile, "opencode.prev"))
+        val oc = size(paths.opencodeBin)
         val apt = size(paths.host("/var/cache/apt")) + size(paths.host("/var/lib/apt/lists"))
-        val home = size(paths.host("/root"))
-        val all = size(root) + size(paths.downloads)
-        return StorageUse(oc, prev, apt, home, (all - oc - prev - apt - home).coerceAtLeast(0))
+        val workspace = size(paths.workspace)
+        val home = size(paths.host("/root")) + workspace
+        val all = size(root) + workspace + size(paths.downloads) + size(paths.previousRootfs) + size(paths.staging)
+        return StorageUse(oc, apt, home, (all - oc - apt - home).coerceAtLeast(0))
     }
 
     /**
-     * Deletes the previous OpenCode, apt's downloaded packages and lists (the next install fetches them
-     * again), and what an interrupted update left behind. Chats, projects and settings stay.
+     * Deletes apt's downloaded packages and lists (the next install fetches them again).
      */
     fun clean(paths: RuntimePaths) {
-        File(paths.opencodeBin.parentFile, "opencode.prev").delete()
-        File(paths.opencodeBin.parentFile, "opencode.swap").delete()
         paths.host("/var/cache/apt").listFiles()?.forEach { if (it.isFile) it.delete() }
         paths.host("/var/cache/apt/archives").listFiles()?.forEach { if (it.isFile && it.name.endsWith(".deb")) it.delete() }
         paths.host("/var/cache/apt/archives/partial").listFiles()?.forEach { it.delete() }
         paths.host("/var/lib/apt/lists").listFiles()?.forEach { if (it.isFile && it.name != "lock") it.delete() }
         paths.host("/var/lib/apt/lists/partial").listFiles()?.forEach { it.delete() }
-        paths.host("/root/.oc-smoke").deleteRecursively()
-        paths.downloads.listFiles()?.forEach { it.deleteRecursively() }
     }
 
     /** Bytes under [f] without following links: the rootfs is full of them, and proot's hard links are links too. */

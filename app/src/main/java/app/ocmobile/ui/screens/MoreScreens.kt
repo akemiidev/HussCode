@@ -166,7 +166,7 @@ fun ServerScreen(nav: Nav) {
                     else -> "Stopped" to c.textDim
                 }
                 Txt(label, size = 19.sp, color = color)
-                Txt("Ubuntu 24.04 (proot) · 127.0.0.1:${prefs.serverPort}", size = 15.sp, color = c.textDim, modifier = Modifier.padding(top = 4.dp))
+                Txt("Debian 12 Slim · 127.0.0.1:${prefs.serverPort}", size = 15.sp, color = c.textDim, modifier = Modifier.padding(top = 4.dp))
                 Row(Modifier.padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     if (rt is RuntimeState.Running || rt is RuntimeState.Starting) SmallButton("Stop", { Graph.runtime.stopServer() }, danger = true)
                     else SmallButton("Start", { Graph.runtime.startServer() }, filled = true)
@@ -179,7 +179,6 @@ fun ServerScreen(nav: Nav) {
                 SettingsRow("Start with the app", icon = Ic.Zap, trailing = { OcSwitch(prefs.autoStartServer) { prefs.autoStartServer = it } })
                 SettingsRow("Keep CPU awake while running", icon = Ic.Server, trailing = { OcSwitch(prefs.keepAwake) { prefs.keepAwake = it } })
                 SettingsRow("Continue cut-off tasks", subtitle = "When the server comes back, a task it stopped in the middle goes on by itself", icon = Ic.Refresh, trailing = { OcSwitch(prefs.autoResume) { prefs.autoResume = it } })
-                SettingsRow("Compatibility mode", subtitle = "PROOT_NO_SECCOMP — try if crashes happen on your phone", icon = Ic.Shield, trailing = { OcSwitch(prefs.noSeccomp) { prefs.noSeccomp = it } })
                 // Android 12+ kills "extra" child processes of apps (phantom process killer), and proot has many
                 SettingsRow("Server keeps stopping?", subtitle = "Developer options → turn on “Disable child process restrictions”", icon = Ic.Info, onClick = {
                     runCatching { ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
@@ -188,13 +187,7 @@ fun ServerScreen(nav: Nav) {
             }
             Spacer(Modifier.height(16.dp))
             SettingsGroup {
-                val up = Graph.ocUpdater
-                SettingsRow("Version ${prefs.opencodeVersion.ifBlank { "?" }}", subtitle = up.busy ?: prefs.ocUpdateError.ifBlank { "Checked once a day. A new build is tested first and takes over only when it works." }, icon = Ic.Download, onClick = {
-                    scope.launch { up.check(manual = true) }
-                })
-                up.previous?.let { v ->
-                    SettingsRow("Go back to the previous version", subtitle = "OpenCode $v is kept", icon = Ic.Undo, onClick = { scope.launch { up.rollback() } })
-                }
+                SettingsRow("OpenCode ${app.ocmobile.runtime.RuntimeController.OC_VERSION}", subtitle = "Pinned to the version supported by this app", icon = Ic.Download)
                 SettingsRow("Space used", subtitle = space?.let { "${mbs(it.total)}" + if (it.freeable > 20_000_000) ", ${mbs(it.freeable)} can be freed" else "" } ?: "Counting…", icon = Ic.Server, onClick = { spaceInfo = true })
                 fun install(compilers: Boolean) {
                     val lines = mutableStateListOf<String>(); tools = lines
@@ -209,7 +202,7 @@ fun ServerScreen(nav: Nav) {
                 SettingsRow("Don't kill the server in background", subtitle = "Exempt the app from battery optimization", icon = Ic.Zap, onClick = {
                     ctx.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + ctx.packageName)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 })
-                SettingsRow("Reset environment", subtitle = "Deletes Ubuntu and everything inside it", icon = Ic.Trash, titleColor = c.danger, onClick = { reset = true })
+                SettingsRow("Reinstall environment", subtitle = "Archives Debian in private storage and reinstalls the pinned runtime", icon = Ic.Refresh, onClick = { reset = true })
             }
             Txt(
                 "Android 12+ may kill background child processes. If the server dies when the screen is off, run once from a computer:\n" +
@@ -227,14 +220,13 @@ fun ServerScreen(nav: Nav) {
             cleaning = true
             scope.launch {
                 kotlinx.coroutines.withContext(Dispatchers.IO) { app.ocmobile.runtime.Storage.clean(Graph.runtime.paths) }
-                prefs.ocPrevVersion = ""
                 measure().join(); cleaning = false; spaceInfo = false
             }
         }), dismissText = "Close") {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf(
-                    "OpenCode" to u.opencode, "Previous OpenCode" to u.previous, "Package cache" to u.aptCache,
-                    "Your chats and projects" to u.home, "Ubuntu and installed tools" to u.system,
+                    "OpenCode" to u.opencode, "Package cache" to u.aptCache,
+                    "Your chats and projects" to u.home, "Debian and installed tools" to u.system,
                 ).filter { it.second > 0 }.forEach { (name, n) ->
                     Row(Modifier.fillMaxWidth()) {
                         Txt(name, size = 15.sp, modifier = Modifier.weight(1f))
@@ -242,15 +234,15 @@ fun ServerScreen(nav: Nav) {
                     }
                 }
                 Txt(
-                    "Freeing deletes the previous OpenCode (it also goes by itself three days after an update) and downloaded packages. Chats, projects and settings stay.",
+                    "Freeing clears downloaded packages. Chats, projects and settings stay.",
                     size = 14.sp, color = Oc.c.textDim, lineHeight = 20.sp, modifier = Modifier.padding(top = 6.dp),
                 )
             }
         }
     }
-    if (reset) OcDialog("Reset environment?", { reset = false }, "Reset", {
+    if (reset) OcDialog("Reinstall environment?", { reset = false }, "Reinstall", {
         reset = false; Graph.runtime.resetRuntime()
-    }, danger = true) { Txt("Ubuntu, OpenCode and all projects under /root will be deleted. Sessions history is lost too.", size = 16.sp, color = Oc.c.textDim) }
+    }, danger = true) { Txt("The current Debian environment is archived privately. Projects and session data are kept; extra system packages need to be installed again.", size = 16.sp, color = Oc.c.textDim) }
 }
 
 @Composable
@@ -387,7 +379,7 @@ fun AboutScreen(nav: Nav) {
                     trailing = { OcSwitch(Graph.prefs.updateAuto) { Graph.prefs.updateAuto = it } })
             }
             Txt(
-                "Unofficial client. Bundles proot and libtalloc from the Termux packages (GPL-2.0 / LGPL-3.0) and downloads Ubuntu Base 24.04 and OpenCode (MIT) on first run.",
+                "Unofficial client. Bundles proot and libtalloc from the Termux packages (GPL-2.0 / LGPL-3.0) and downloads Debian 12 Slim, Node.js and OpenCode on first run.",
                 size = 13.sp, color = c.textDim, modifier = Modifier.padding(20.dp), lineHeight = 19.sp,
             )
         }
