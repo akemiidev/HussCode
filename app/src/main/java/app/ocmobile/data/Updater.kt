@@ -30,14 +30,14 @@ import java.io.File
 import java.util.concurrent.TimeUnit
 
 /**
- * Updates from GitHub releases: every few hours it checks mistqkw/cl0udly-mobile,
+ * Updates from HussCode's GitHub releases,
  * compares the version with the installed one, downloads the APK on "Install" and hands it to the system installer.
  */
 object Updater {
-    const val REPO = "mistqkw/cl0udly-mobile"
+    const val REPO = "akemiidev/HussCode"
     private const val EVERY_MS = 60 * 60 * 1000L
 
-    data class Release(val tag: String, val name: String, val notes: String, val apkUrl: String, val size: Long, val page: String)
+    data class Release(val tag: String, val name: String, val notes: String, val apkUrl: String, val size: Long, val page: String, val sha256: String)
 
     sealed interface State {
         data object Idle : State
@@ -92,9 +92,10 @@ object Updater {
             if (android.os.Build.SUPPORTED_64_BIT_ABIS.isEmpty()) return@mapNotNull null
             val apk = (o["assets"] as? JsonArray)?.map { it.jsonObject }
                 ?.firstOrNull { val n = it.str("name"); n.endsWith(".apk") && !n.contains("-armv7") } ?: return@mapNotNull null
+            val sha256 = apk.str("digest").removePrefix("sha256:").takeIf { it.matches(Regex("[a-f0-9]{64}")) } ?: return@mapNotNull null
             Release(
                 tag = o.str("tag_name"), name = o.str("name").ifBlank { o.str("tag_name") }, notes = o.str("body"),
-                apkUrl = apk.str("browser_download_url"), size = apk["size"]?.jsonPrimitive?.long ?: 0, page = o.str("html_url"),
+                apkUrl = apk.str("browser_download_url"), size = apk["size"]?.jsonPrimitive?.long ?: 0, page = o.str("html_url"), sha256 = sha256,
             )
         }.maxWithOrNull { a, b -> compare(a.tag, b.tag) }
     }
@@ -130,7 +131,7 @@ object Updater {
                 val apk = File(app.cacheDir, "updates/${r.tag}.apk")
                 withContext(Dispatchers.IO) {
                     File(app.cacheDir, "updates").listFiles()?.filter { it.name != apk.name && it.name != apk.name + ".part" }?.forEach { it.delete() }
-                    Downloader.fetch(r.apkUrl, apk, null) { done, total ->
+                    Downloader.fetch(r.apkUrl, apk, r.sha256) { done, total ->
                         state.value = State.Downloading(r, if (total > 0) done.toFloat() / total else 0f)
                     }
                     if (r.size > 0 && apk.length() != r.size) { apk.delete(); error("The download was cut short, try again") }
