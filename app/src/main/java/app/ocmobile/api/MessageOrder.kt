@@ -21,6 +21,6 @@ object MessageOrder {
         return result
     }
 
-    fun <T> merge(local: T, incoming: List<T>, key: (T) -> Pair<Long, String>, same: (T, T) -> Boolean): List<T> =
+    fun <T> mergeOne(local: T, incoming: List<T>, key: (T) -> Pair<Long, String>, same: (T, T) -> Boolean): List<T> =
         merge(listOf(local), incoming, key, same)
 }

@@ -259,12 +259,11 @@ class OpenCodeApi(private val prefs: Prefs) {
             val response = data(call("GET", sessionPath("/$id/message"), dir(directory) + mapOf("limit" to limit.toString())))
             return parseMessages(response as? JsonArray ?: throw IOException("Missing messages"))
         }
-        val pageSize = ApiLimits.clamp(limit)
         val found = ArrayList<MessageWithParts>()
         val seen = HashSet<String>()
         var cursor: String? = null
         for (page in 0 until 200) {
-            val query = if (cursor == null) mapOf("limit" to pageSize.toString(), "order" to "asc") else mapOf("cursor" to cursor)
+            val query = ApiLimits.pageQuery(cursor, limit, if (newestFirst) "desc" else "asc")
             val response = call("GET", sessionPath("/$id/message"), dir(directory) + query) as? JsonObject
                 ?: throw IOException("Missing messages")
             val items = response.arr("data") ?: throw IOException("Invalid V2 message page")
