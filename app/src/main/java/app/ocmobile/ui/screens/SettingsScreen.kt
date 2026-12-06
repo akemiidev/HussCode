@@ -274,7 +274,7 @@ fun OcSettingsScreen(nav: Nav) {
                     is RuntimeState.Starting -> "Starting…"; is RuntimeState.Crashed -> "Restarting…"; else -> "Stopped"
                 }, icon = Ic.Server, onClick = { nav.push(Route.Server) })
                 SettingsRow("Config (opencode.json)", icon = Ic.Code, onClick = { nav.push(Route.ConfigEditor) })
-                SettingsRow("Backup & move", subtitle = "Everything in one file", icon = Ic.Archive, onClick = { nav.push(Route.Backup) })
+                 SettingsRow("Backup & restore", subtitle = "Private local backup", icon = Ic.Archive, onClick = { nav.push(Route.Backup) })
             }
         }
     }

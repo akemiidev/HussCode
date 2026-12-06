@@ -1,18 +1,21 @@
 package app.ocmobile.data
 
-import android.content.ContentValues
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
-import android.os.Build
-import android.provider.MediaStore
 import app.ocmobile.Graph
 import app.ocmobile.MainActivity
 import app.ocmobile.ui.theme.AppIcons
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -21,19 +24,16 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 
-/**
- * Moving everything to another build or phone: the Ubuntu home folder (chats, provider sign-ins, memory,
- * skills, projects, git and gh) plus the app settings, as one archive in "Downloads/OpenCode".
- */
+/** Local snapshot; never exposed through SAF, MediaStore, or FileProvider. */
 object Backup {
-    private const val PREFS_FILE = "/root/.ocmobile-prefs.json"
-    private const val TMP = "/tmp/ocmobile-backup.tgz"
-    /** Heavy and recoverable things are left out. */
-    private val EXCLUDE = listOf("root/.cache", "root/.npm", "root/.bun/install/cache", "root/.local/share/opencode/log", "root/.local/share/opencode/bin", "root/outbox/opencode-backup-*", "*/node_modules")
+    private const val PREFS_FILE = "prefs.json"
+    private val lock = Mutex()
+    private val exclusions = listOf("root/.cache", "root/.npm", "root/.bun/install/cache", "root/.local/share/opencode/log", "root/.local/share/opencode/bin", "root/.ocmobile-prefs.json", "root/outbox/opencode-backup-*", "*/node_modules")
 
     sealed interface State {
         data object Idle : State
@@ -45,10 +45,14 @@ object Backup {
 
     val state = MutableStateFlow<State>(State.Idle)
 
+    private fun snapshot(ctx: Context) = File(ctx.noBackupFilesDir, "husscode-snapshot.tar.gz")
+
+    fun hasSnapshot(ctx: Context) = snapshot(ctx).isFile
+
     private fun prefsJson(ctx: Context): String = buildJsonObject {
         ctx.getSharedPreferences("oc", Context.MODE_PRIVATE).all.forEach { (k, v) ->
             when (v) {
-                is String -> put(k, v)
+                is String -> put(k, buildJsonObject { put("text", v) })
                 is Boolean -> put(k, v)
                 is Int -> put(k, "i:$v")
                 is Long -> put(k, v)
@@ -58,101 +62,133 @@ object Backup {
         }
     }.toString()
 
-    /** The server is stopped while archiving: the chat database is SQLite and can't be copied live. */
-    private suspend fun <T> withServerStopped(block: suspend () -> T): T {
-        val rt = Graph.runtime
-        rt.stopServer()
-        // the old server loop must finish completely, otherwise it writes "stopped" over the new start
-        kotlinx.coroutines.withTimeoutOrNull(20_000) { while (rt.serverAlive) delay(200) }
-        delay(800)
-        try { return block() } finally { rt.startServer() }
+    private fun scratch(): File {
+        val dir = Graph.paths.host("/tmp")
+        check(dir.isDirectory || dir.mkdirs()) { "Cannot prepare private backup folder." }
+        return Files.createTempDirectory(dir.toPath(), ".huss-backup-").toFile()
     }
 
-    suspend fun export(ctx: Context) = withContext(Dispatchers.IO) {
+    /** Stop SQLite before reading or replacing the server's files. */
+    private suspend fun <T> withServerStopped(restartAfter: Boolean = true, block: suspend () -> T): T {
+        val rt = Graph.runtime
+        val wasRunning = !rt.userStopped
+        var done = false
+        rt.stopServer()
         try {
-            state.value = State.Working("Stopping the server")
-            val out = withServerStopped {
-                Graph.paths.host(PREFS_FILE).writeText(prefsJson(ctx))
-                state.value = State.Working("Packing chats, memory, skills and projects")
-                val ex = EXCLUDE.joinToString(" ") { "--exclude='$it'" }
-                val log = StringBuilder()
-                val rc = Graph.runtime.runGuest(listOf("/bin/bash", "-lc", "rm -f $TMP; tar -czf $TMP $ex -C / root"), timeoutSec = 1800) { log.appendLine(it) }
-                // tar returns 1 if a file changed on the fly; the archive is still fine
-                if (rc != 0 && rc != 1) error("tar failed: " + log.lines().takeLast(3).joinToString(" "))
-                Graph.paths.host(TMP)
-            }
-            state.value = State.Working("Saving to Downloads")
-            val name = "opencode-backup-" + SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date()) + ".tar.gz"
-            val size = out.length()
-            if (Build.VERSION.SDK_INT >= 29) {
-                val v = ContentValues().apply {
-                    put(MediaStore.Downloads.DISPLAY_NAME, name); put(MediaStore.Downloads.MIME_TYPE, "application/gzip")
-                    put(MediaStore.Downloads.RELATIVE_PATH, "Download/OpenCode")
-                }
-                val uri = ctx.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v) ?: error("Android refused to create the file")
-                ctx.contentResolver.openOutputStream(uri)!!.use { o -> out.inputStream().use { it.copyTo(o) } }
-            } else {
-                @Suppress("DEPRECATION")
-                val dir = File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS), "OpenCode").apply { mkdirs() }
-                out.copyTo(File(dir, name), overwrite = true)
-            }
-            out.delete()
-            Graph.paths.host(PREFS_FILE).delete()
-            state.value = State.Saved("Downloads/OpenCode/$name", size)
-        } catch (e: Exception) {
-            state.value = State.Failed(e.message ?: "Backup failed")
+            withTimeout(20_000) { while (rt.serverAlive) delay(200) }
+            return block().also { done = true }
+        } finally {
+            if (wasRunning && (restartAfter || !done)) rt.startServer()
         }
     }
 
-    /** Restore: needs Ubuntu installed. Afterwards the app restarts to pick up the settings. */
-    suspend fun restore(ctx: Context, uri: Uri) = withContext(Dispatchers.IO) {
+    suspend fun export(ctx: Context) = operation {
+        val stage = scratch()
+        val out = File(stage, "snapshot.tar.gz")
         try {
-            require(Graph.paths.rootfsReady) { "Set up the environment first, then restore." }
-            state.value = State.Working("Copying the backup")
-            val tmp = Graph.paths.host(TMP).apply { parentFile?.mkdirs() }
-            ctx.contentResolver.openInputStream(uri)?.use { i -> tmp.outputStream().use { i.copyTo(it) } } ?: error("Could not read the file")
             state.value = State.Working("Stopping the server")
             withServerStopped {
-                state.value = State.Working("Unpacking")
-                val log = StringBuilder()
-                val rc = Graph.runtime.runGuest(listOf("/bin/bash", "-lc", "tar -xzf $TMP -C / && rm -f $TMP"), timeoutSec = 1800) { log.appendLine(it) }
-                if (rc != 0) error("tar failed: " + log.lines().takeLast(3).joinToString(" "))
+                File(stage, PREFS_FILE).writeText(prefsJson(ctx))
+                state.value = State.Working("Packing chats, memory, skills and projects")
+                val guest = "/tmp/${stage.name}"
+                val args = listOf("tar", "-czf", "$guest/${out.name}") + exclusions.map { "--exclude=$it" } +
+                    listOf("-C", "/", "root", "workspace", "-C", guest, PREFS_FILE)
+                check(Graph.runtime.runGuest(args, cwd = "/", timeoutSec = 1800) == 0) { "Backup could not read all files. Previous backup was kept." }
             }
-            val pf = Graph.paths.host(PREFS_FILE)
-            if (pf.isFile) {
-                applyPrefs(ctx, kotlinx.serialization.json.Json.parseToJsonElement(pf.readText()).jsonObject)
-                pf.delete()
+            val target = snapshot(ctx)
+            Files.move(out.toPath(), target.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+            state.value = State.Saved("Private storage on this phone", target.length())
+        } finally {
+            stage.deleteRecursively()
+        }
+    }
+
+    suspend fun restore(ctx: Context) = operation {
+        val archive = snapshot(ctx)
+        require(archive.isFile) { "No private backup exists." }
+        val stage = scratch()
+        try {
+            state.value = State.Working("Stopping the server")
+            withServerStopped(restartAfter = false) {
+                state.value = State.Working("Unpacking into private staging")
+                val input = archive.copyTo(File(stage, "snapshot.tar.gz"))
+                val unpacked = File(stage, "unpacked").apply { check(mkdir()) }
+                val guest = "/tmp/${stage.name}"
+                val args = listOf("tar", "-xzf", "$guest/${input.name}", "--no-same-owner", "-C", "$guest/${unpacked.name}")
+                check(Graph.runtime.runGuest(args, cwd = "/", timeoutSec = 1800) == 0) { "Invalid backup; existing files were kept." }
+                val prefs = Json.parseToJsonElement(File(unpacked, PREFS_FILE).readText()).jsonObject
+                val pairs = listOf(File(unpacked, "root") to Graph.paths.host("/root"), File(unpacked, "workspace") to Graph.paths.workspace)
+                check(pairs.all { (from, to) -> Files.isDirectory(from.toPath(), NOFOLLOW_LINKS) && Files.isDirectory(to.toPath(), NOFOLLOW_LINKS) }) { "Incomplete backup; existing files were kept." }
+                replaceData(ctx, pairs, prefs)
             }
             state.value = State.Restored
-            delay(900)
-            restart(ctx)
-        } catch (e: Exception) {
-            state.value = State.Failed(e.message ?: "Restore failed")
+        } finally {
+            stage.deleteRecursively()
         }
+        restart(ctx)
     }
 
-    private fun applyPrefs(ctx: Context, o: JsonObject) {
-        val e = ctx.getSharedPreferences("oc", Context.MODE_PRIVATE).edit()
-        o.forEach { (k, v) ->
-            val p = v as? JsonPrimitive ?: return@forEach
-            when {
-                p.isString && p.content.startsWith("i:") -> p.content.drop(2).toIntOrNull()?.let { e.putInt(k, it) }
-                p.isString && p.content.startsWith("f:") -> p.content.drop(2).toFloatOrNull()?.let { e.putFloat(k, it) }
-                p.isString -> e.putString(k, p.content)
-                p.booleanOrNull != null -> e.putBoolean(k, p.booleanOrNull!!)
-                p.longOrNull != null -> e.putLong(k, p.longOrNull!!)
+    private fun replaceData(ctx: Context, pairs: List<Pair<File, File>>, prefs: JsonObject) {
+        // Keep the previous trees outside staging if a crash or failed rollback interrupts restore.
+        val recovery = Files.createTempDirectory(ctx.noBackupFilesDir.toPath(), "before-restore-").toFile()
+        val moved = mutableListOf<Triple<File, File, File>>()
+        try {
+            for ((source, target) in pairs) {
+                val previous = File(recovery, source.name)
+                Files.move(target.toPath(), previous.toPath(), ATOMIC_MOVE)
+                moved += Triple(source, target, previous)
+                Files.move(source.toPath(), target.toPath(), ATOMIC_MOVE)
+            }
+            applyPrefs(ctx, prefs)
+        } catch (e: Exception) {
+            for ((source, target, previous) in moved.asReversed()) {
+                if (target.exists()) Files.move(target.toPath(), source.toPath(), ATOMIC_MOVE)
+                Files.move(previous.toPath(), target.toPath(), ATOMIC_MOVE)
+            }
+            throw e
+        }
+        recovery.deleteRecursively()
+    }
+
+    private suspend fun operation(block: suspend () -> Unit) = withContext(Dispatchers.IO) {
+        lock.withLock {
+            try {
+                require(!Graph.devices.isRemote && Graph.paths.rootfsReady) { "Set up and select the local environment first." }
+                block()
+            } catch (e: TimeoutCancellationException) {
+                state.value = State.Failed("Could not stop the local server in time.")
+            } catch (e: CancellationException) {
+                state.value = State.Idle
+                throw e
+            } catch (e: Exception) {
+                state.value = State.Failed(e.message ?: "Backup operation failed")
             }
         }
-        e.putBoolean("onboarded", true)
-        e.commit()
-        o["app_icon"]?.let { (it as? JsonPrimitive)?.content }?.let { runCatching { AppIcons.apply(ctx, it) } }
     }
 
-    /** A new process with clean settings: reopen the app and end this one. */
+    private fun applyPrefs(ctx: Context, prefs: JsonObject) {
+        val editor = ctx.getSharedPreferences("oc", Context.MODE_PRIVATE).edit()
+        prefs.forEach { (k, value) ->
+            when (value) {
+                is JsonObject -> (value["text"] as? JsonPrimitive)?.let { editor.putString(k, it.content) }
+                is JsonPrimitive -> when {
+                    value.isString && value.content.startsWith("i:") -> value.content.drop(2).toIntOrNull()?.let { editor.putInt(k, it) }
+                    value.isString && value.content.startsWith("f:") -> value.content.drop(2).toFloatOrNull()?.let { editor.putFloat(k, it) }
+                    value.booleanOrNull != null -> editor.putBoolean(k, value.booleanOrNull!!)
+                    value.longOrNull != null -> editor.putLong(k, value.longOrNull!!)
+                    else -> Unit
+                }
+                else -> Unit
+            }
+        }
+        editor.putBoolean("onboarded", true)
+        check(editor.commit()) { "Could not restore settings." }
+        ((prefs["app_icon"] as? JsonObject)?.get("text") as? JsonPrimitive)?.let { runCatching { AppIcons.apply(ctx, it.content) } }
+    }
+
     private suspend fun restart(ctx: Context) {
-        Graph.runtime.stopServer()
         withContext(Dispatchers.Main) {
-            ctx.startActivity(Intent.makeRestartActivityTask(android.content.ComponentName(ctx, MainActivity::class.java)))
+            ctx.startActivity(Intent.makeRestartActivityTask(ComponentName(ctx, MainActivity::class.java)))
         }
         delay(300)
         Runtime.getRuntime().exit(0)

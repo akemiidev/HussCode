@@ -109,9 +109,9 @@ object OutFiles {
 
     /** Guest path → host file, only if it's a regular file inside the environment. */
     fun host(guest: String): File? {
-        if (!guest.startsWith("/") || guest.contains("..")) return null
-        val f = Graph.paths.host(guest)
-        return f.takeIf { it.isFile && it.canonicalPath.startsWith(Graph.paths.rootfs.canonicalPath) }
+        return Graph.paths.let { paths ->
+            app.ocmobile.data.WorkspaceFiles.guestFile(guest, paths.rootfs, paths.workspace, paths::host)?.takeIf { it.isFile }
+        }
     }
 
     fun mime(f: File): String =

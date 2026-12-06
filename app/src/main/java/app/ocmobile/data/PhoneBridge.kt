@@ -173,12 +173,15 @@ object PhoneBridge {
     )
 
     private fun servePreview(out: OutputStream, guest: String) {
-        val root = Graph.paths.host("/").canonicalFile
-        var f = Graph.paths.host(guest).canonicalFile
-        if (!f.path.startsWith(root.path)) return respond(out, 404, "text/plain", ByteArray(0))
-        if (f.isDirectory) f = File(f, "index.html")
+        var f = guestFile(guest) ?: return respond(out, 404, "text/plain", ByteArray(0))
+        if (f.isDirectory) f = guestFile(guest.trimEnd('/') + "/index.html")
+            ?: return respond(out, 404, "text/plain", ByteArray(0))
         if (!f.isFile) return respond(out, 404, "text/plain", "not found".toByteArray())
         respond(out, 200, mime[f.extension.lowercase()] ?: "application/octet-stream", f.readBytes())
+    }
+
+    private fun guestFile(guest: String): File? = Graph.paths.let {
+        WorkspaceFiles.guestFile(guest, it.rootfs, it.workspace, it::host)
     }
 
     // ---------- MCP ----------
@@ -359,19 +362,24 @@ object PhoneBridge {
 
     private suspend fun takePhoto(dir: String): String {
         needOpen()
+        val folder = guestFile(dir) ?: error("Choose a folder inside the Linux environment.")
         val d = CompletableDeferred<File?>()
         photo = d
         withContext(Dispatchers.Main) { ctx.startActivity(Intent(ctx, PhotoActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
         val shot = withTimeoutOrNull(180_000) { d.await() } ?: error("No photo was taken.")
         val name = "photo-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date()) + ".jpg"
-        val dest = File(Graph.paths.host(dir), name).apply { parentFile?.mkdirs() }
-        shot.copyTo(dest, overwrite = true); shot.delete()
+        check(folder.isDirectory || folder.mkdirs()) { "Cannot create photo folder." }
+        val dest = guestFile(dir.trimEnd('/') + "/$name") ?: error("Unsafe photo destination.")
+        shot.copyTo(dest, overwrite = false); shot.delete()
         return "Saved ${dir.trimEnd('/')}/$name"
     }
 
     private fun saveToDownloads(guest: String): String {
-        val f = Graph.paths.host(guest)
-        if (!f.isFile) error("No such file: $guest")
+        val f = guestFile(guest) ?: error("File is outside the Linux environment.")
+        val roots = listOf(Graph.paths.workspace, Graph.paths.host("/root/outbox"))
+        val root = roots.map { it.canonicalFile.toPath() }.firstOrNull { f.toPath().startsWith(it) }
+            ?: error("Only project and outbox files can be copied to Downloads.")
+        require(f.isFile && root.relativize(f.toPath()).none { it.toString().startsWith('.') } && WorkspaceFiles.exportable(f)) { "File is not suitable for public Downloads." }
         val mt = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(f.extension.lowercase()) ?: "application/octet-stream"
         if (Build.VERSION.SDK_INT >= 29) {
             val v = ContentValues().apply { put(MediaStore.Downloads.DISPLAY_NAME, f.name); put(MediaStore.Downloads.MIME_TYPE, mt); put(MediaStore.Downloads.RELATIVE_PATH, "Download/OpenCode") }

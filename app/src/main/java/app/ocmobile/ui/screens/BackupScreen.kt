@@ -1,8 +1,6 @@
 package app.ocmobile.ui.screens
 
 import app.ocmobile.ui.theme.screenBackdrop
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -41,30 +39,30 @@ import app.ocmobile.ui.theme.Ic
 import app.ocmobile.ui.theme.Oc
 import kotlinx.coroutines.launch
 
-/** Backup and moving to another build or phone. */
+/** Private local backup and restore. */
 @Composable
 fun BackupScreen(nav: Nav) {
     val c = Oc.c
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val st by Backup.state.collectAsState()
-    var pending by remember { mutableStateOf<android.net.Uri?>(null) }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { pending = it }
+    var pending by remember { mutableStateOf(false) }
     val busy = st is Backup.State.Working
 
     Column(Modifier.fillMaxSize().screenBackdrop("BackupScreen1")) {
-        TopBar("Backup & move", left = { IconBtn(Ic.Back, { if (!busy) nav.pop() }) })
+        TopBar("Backup & restore", left = { IconBtn(Ic.Back, { if (!busy) nav.pop() }) })
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 32.dp)) {
             Txt(
-                "One file with everything: chats, sign-ins, memory, skills, projects, GitHub and your settings. Restore it on another phone or after reinstalling.",
+                "Save chats, projects, sign-ins, memory, skills and settings in this app’s private storage. The backup stays on this phone and is removed if you uninstall the app or clear its data.",
                 Modifier.padding(horizontal = 20.dp).padding(bottom = 14.dp), size = 15.sp, color = c.textDim, lineHeight = 21.sp,
             )
             SettingsGroup {
-                SettingsRow("Back up everything", subtitle = "Saved to Downloads/OpenCode", icon = Ic.Download,
+                SettingsRow("Back up now", subtitle = "Replaces the previous private backup", icon = Ic.Download,
                     onClick = { if (!busy && !Graph.devices.isRemote) scope.launch { Backup.export(ctx) } })
-                SettingsRow("Restore from a backup", subtitle = "Replaces what is here now", icon = Ic.Undo,
-                    onClick = { if (!busy) picker.launch(arrayOf("*/*")) })
+                SettingsRow("Restore private backup", subtitle = if (Backup.hasSnapshot(ctx)) "Replaces local data and restarts the app" else "No backup saved", icon = Ic.Undo,
+                    onClick = { if (!busy && !Graph.devices.isRemote && Backup.hasSnapshot(ctx)) pending = true })
             }
+            Txt("Older backups in Downloads/OpenCode may contain sign-ins in plain text. They are not moved or deleted by HussCode.", Modifier.padding(20.dp), size = 14.sp, color = c.textDim)
             if (Graph.devices.isRemote) Txt("Backups cover the server on this phone. Switch to it first.", Modifier.padding(20.dp), size = 14.sp, color = c.textDim)
             when (val s = st) {
                 is Backup.State.Working -> Row(Modifier.padding(20.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -74,7 +72,7 @@ fun BackupScreen(nav: Nav) {
                     SectionLabel("Done")
                     Txt("${s.where} · ${"%.1f".format(java.util.Locale.US, s.bytes / 1048576.0)} MB", Modifier.padding(horizontal = 20.dp), size = 15.sp, family = Oc.mono)
                     Spacer(Modifier.height(6.dp))
-                    Txt("Keep it private: it holds your sign-ins.", Modifier.padding(horizontal = 20.dp), size = 14.sp, color = c.textDim)
+                    Txt("Nothing was written to Downloads.", Modifier.padding(horizontal = 20.dp), size = 14.sp, color = c.textDim)
                 }
                 is Backup.State.Restored -> Txt("Restored. Restarting…", Modifier.padding(20.dp), size = 15.sp)
                 is Backup.State.Failed -> Txt(s.message, Modifier.padding(20.dp), size = 14.sp, color = c.danger, lineHeight = 19.sp)
@@ -82,9 +80,9 @@ fun BackupScreen(nav: Nav) {
             }
         }
     }
-    pending?.let { uri ->
-        OcDialog("Restore this backup?", { pending = null }, confirmText = "Restore", danger = true, onConfirm = {
-            pending = null; scope.launch { Backup.restore(ctx, uri) }
-        }) { Txt("Chats, memory, skills and settings from the file replace the ones here. The app restarts when it is done.", size = 15.sp, color = c.textDim, lineHeight = 21.sp) }
+    if (pending) {
+        OcDialog("Restore this backup?", { pending = false }, confirmText = "Restore", danger = true, onConfirm = {
+            pending = false; scope.launch { Backup.restore(ctx) }
+        }) { Txt("Chats, projects, memory, skills and settings from the backup replace the ones here. The app restarts when it is done.", size = 15.sp, color = c.textDim, lineHeight = 21.sp) }
     }
 }

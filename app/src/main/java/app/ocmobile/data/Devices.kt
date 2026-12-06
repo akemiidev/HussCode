@@ -45,7 +45,7 @@ class Devices(private val prefs: Prefs) {
         if (id == activeId.value) return
         // each device has its own "current project": paths on the computer and on the phone differ
         prefs.setDir(activeId.value, prefs.currentDir)
-        prefs.currentDir = prefs.getDir(id) ?: if (id.isEmpty()) "/root/work" else ""
+        prefs.currentDir = prefs.getDir(id) ?: if (id.isEmpty()) app.ocmobile.runtime.RuntimePaths.WORKSPACE else ""
         prefs.activeDevice = id
         activeId.value = id
     }
