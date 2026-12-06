@@ -368,12 +368,43 @@ class OpenCodeApi(private val prefs: Prefs) {
 
     // ---------- config, agents, MCP ----------
 
-    suspend fun config(): JsonObject = call("GET", "/config") as? JsonObject ?: JsonObject(emptyMap())
+    suspend fun config(): JsonObject = if (localV2) {
+        val file = java.io.File(Graph.paths.host("/root/.config/opencode"), "opencode.json")
+        runCatching { OcJson.parseToJsonElement(file.readText()) as? JsonObject }.getOrNull() ?: JsonObject(emptyMap())
+    } else call("GET", "/config") as? JsonObject ?: JsonObject(emptyMap())
 
-    /** Global config (~/.config/opencode): the server writes the file itself and applies changes without a restart. */
-    suspend fun patchGlobalConfig(patch: JsonObject): JsonObject = call("PATCH", "/global/config", body = patch) as? JsonObject ?: JsonObject(emptyMap())
+    /** V2 has no config PATCH route; local settings are merged into its private config file. */
+    private fun patchLocalConfig(patch: JsonObject) {
+        val dir = Graph.paths.host("/root/.config/opencode")
+        dir.mkdirs()
+        val file = java.io.File(dir, "opencode.json")
+        val stored = runCatching { org.json.JSONObject(file.readText()) }.getOrDefault(org.json.JSONObject())
+        fun merge(target: org.json.JSONObject, source: org.json.JSONObject) {
+            val keys = source.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val value = source.opt(key)
+                if (value is org.json.JSONObject && target.optJSONObject(key) != null) merge(target.getJSONObject(key), value)
+                else target.put(key, value)
+            }
+        }
+        merge(stored, org.json.JSONObject(OcJson.encodeToString(JsonObject.serializer(), patch)))
+        file.writeText(stored.toString(2))
+    }
 
-    suspend fun patchConfig(patch: JsonObject): JsonObject = call("PATCH", "/config", body = patch) as? JsonObject ?: JsonObject(emptyMap())
+    /** Global config (~/.config/opencode): the V1 server writes it itself; V2 reads the file. */
+    suspend fun patchGlobalConfig(patch: JsonObject): JsonObject {
+        if (localV2) {
+            patchLocalConfig(patch)
+            runCatching { call("POST", "/api/location/reload") }
+        } else call("PATCH", "/global/config", body = patch)
+        return patch
+    }
+
+    suspend fun patchConfig(patch: JsonObject): JsonObject {
+        if (localV2) return patchGlobalConfig(patch)
+        return call("PATCH", "/config", body = patch) as? JsonObject ?: JsonObject(emptyMap())
+    }
 
     suspend fun agents(): List<AgentInfo> = if (localV2) catalogV2("agent").mapNotNull { a ->
         a.str("id")?.let { AgentInfo(it, a.str("description"), a.str("mode") ?: "primary", hidden = a.bool("hidden") == true) }
